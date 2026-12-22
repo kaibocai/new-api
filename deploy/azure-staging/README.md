@@ -330,11 +330,9 @@ cd deploy/azure-staging
   - `e2e/sse-envoy/mock_upstream.py` 的监听队列从 5 改为 256。mock 是从源码目录挂载进容器的，`release` 只会替换 New API，所以运行中的 mock 进程仍是旧代码。要生效，需要再重启 `mock-upstream` 容器，这会中断当时正在进行的 mock 流（只影响 mock-chat，几秒内恢复）。
   - `cosmocai` 新增 `monitor` 子命令。监控容器要另外运行 `cosmocai monitor up` 才会启动，会多用最多约 0.7 GB 内存、1.2 个 CPU；不影响现有容器。
 
-本地还有一批 TTFT 分段和长流改动（尚未推送），发布时需要注意：
+TTFT 分段和长流改动已在 1ac8ffb9 推送并发布（见下文“已发布 1ac8ffb9”）：
 - `app/envoy.yaml` 的访问日志加了逐请求计时字段和 `X-Bench-Id`，要执行 `restart-envoy` 才生效，会中断进行中的流；
 - `app/docker-compose.yml` 给 mock 加了 `MOCK_TIMING`（默认 0）。mock 新增的 `[pace:…]` 长流模式和计时日志，要重启 mock 才生效：`cosmocai restart-mock 1` 开启计时，`cosmocai restart-mock 0` 关闭。这个开关不持久，之后执行 `cosmocai up` 时会恢复为关闭。
-
-没有这些改动时，Staging 只能用消费日志里的 `frt` 做粗略拆分，见 `e2e/sse-bench/README.md` 第 D 节。
 
 两种情况都建议先运行 `./stage.sh backup`。
 
@@ -353,6 +351,22 @@ cd deploy/azure-staging
 - 本机 `.local/stage.env` 中的 APP_REF 已改为 45ce2213。
 
 25、50 路的结果见 `e2e/sse-bench/README.md` 的 B 节。
+
+**已发布 1ac8ffb9**（2026-12-22 15:57–16:05 UTC）：
+1. 回滚点为 45ce2213，即发布前运行的版本。
+2. 先运行 `./stage.sh backup`，生成 144 KB 的 dump；用 `pg_restore -l` 能读出 users、options、tokens、logs、channels 五张表的数据。
+3. 运行 `./stage.sh release 1ac8ffb9…`：滚动替换 New API，耗时约 5.1 分钟（含镜像构建）。
+4. 在 VM 上读 Envoy 的 `http.cosmocai.downstream_rq_active`，确认没有进行中的请求（两次读数都为 0）后，运行 `cosmocai restart-envoy`；再确认为 0 后，运行 `cosmocai restart-mock 1`（开启计时）。
+5. 复核：
+   - 只用系统根证书访问 HTTPS，返回 200，`setup=true`；
+   - 3 种路径写法的初始化 POST 都返回 403；
+   - 3300、9090、9901、22 从外部都不可达；
+   - Prometheus 的 3 个抓取目标都为 up；
+   - mock 计时日志能与 Envoy 日志按请求对齐。
+6. 本机 `.local/stage.env` 中的 APP_REF 已改为 1ac8ffb9。
+7. mock 计时日志保持开启：每个流写一行时间戳和基准 ID，不记录提示词或内容。之后 `cosmocai up` 或 `cosmocai restart-mock 0` 会把它关闭。
+
+逐请求分段的结果见 `e2e/sse-bench/README.md` 的 D 节。
 
 ## 11. 尚未验证
 

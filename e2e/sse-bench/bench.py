@@ -431,7 +431,7 @@ def main():
     ap.add_argument("--base", required=True)
     ap.add_argument("--key-file", required=True)
     ap.add_argument("--stages", default="1,10,25,50,100", help="SIZE or SIZE@SECONDS, comma separated; '' = none")
-    ap.add_argument("--rounds", type=int, default=1, help="rounds per stage; stage 1 runs at least 5")
+    ap.add_argument("--rounds", type=int, help="rounds per stage (default 1; stage 1 defaults to 5)")
     ap.add_argument("--pause", type=float, default=10, help="seconds between rounds and stages")
     ap.add_argument("--pace-ms", type=int, default=80, help="piece interval of SIZE@SECONDS and soak streams")
     ap.add_argument("--soak-seconds", type=float, default=0)
@@ -457,7 +457,7 @@ def main():
     base = args.base.rstrip("/")
     target = Target(base)
     account = Account(base, creds) if creds.get("username") and creds.get("password") else None
-    plan = [(size, seconds, pieces, max(args.rounds, 5) if size == 1 and not seconds else args.rounds)
+    plan = [(size, seconds, pieces, args.rounds or (5 if size == 1 and not seconds else 1))
             for size, seconds, pieces in (parse_stages(args.stages, args.pace_ms) if args.stages else [])]
     report = {"model": MODEL, "plan": [list(p) for p in plan], "pace_ms": args.pace_ms,
               "limits": {"max_requests": args.max_requests, "max_usd": args.max_usd,
