@@ -326,11 +326,27 @@ cd deploy/azure-staging
 **版本对齐**：只读比对显示，VM 上实际运行的 `app/cosmocai`、`app/docker-compose.yml` 和 `app/envoy.yaml` 与 36205ea9 完全一致（git 对象哈希相同）。差别只有 git checkout 停在 9fea2c24，以及只在本机使用的 `stage.sh`、`README.md`、`acme-dns-wait.sh`。发布时要区分两种目标：
 
 - **只对齐到 36205ea9**：运行中的文件不变，行为不变。`release` 只切换 git checkout，并滚动替换一次 New API（在途流可完成）。自定义域名、证书、站点地址和数据都不受影响。
-- **发布包含本轮新功能的 commit**（尚未推送）：会改变运行行为。
+- **发布包含本轮新功能的 commit**（45ce2213，已推送并发布）：会改变运行行为。
   - `e2e/sse-envoy/mock_upstream.py` 的监听队列从 5 改为 256。mock 是从源码目录挂载进容器的，`release` 只会替换 New API，所以运行中的 mock 进程仍是旧代码。要生效，需要再重启 `mock-upstream` 容器，这会中断当时正在进行的 mock 流（只影响 mock-chat，几秒内恢复）。
   - `cosmocai` 新增 `monitor` 子命令。监控容器要另外运行 `cosmocai monitor up` 才会启动，会多用最多约 0.7 GB 内存、1.2 个 CPU；不影响现有容器。
 
 两种情况都建议先运行 `./stage.sh backup`。
+
+**已发布 45ce2213**（2026-12-22 13:3x UTC）：
+1. 回滚点为 36205ea9，其运行文件与发布前 VM 上实际运行的相同。
+2. 先运行 `./stage.sh backup`，生成 140 KB 的 dump；用 `pg_restore -l` 能读出 users、options、tokens、logs、channels 五张表的数据。
+3. 运行 `./stage.sh release 45ce2213…`：滚动替换 New API，耗时约 5.6 分钟（含镜像构建）。脚本提示 envoy.yaml 有变化，是因为它和旧 checkout 9fea2c24 比较；那些改动早已在运行，渲染后的配置与发布版本一致。
+4. 确认 Envoy 下游没有进行中的请求后，重启 `mock-upstream`，队列修复生效。
+5. 运行 `cosmocai monitor up`：Prometheus 在 127.0.0.1:9090，Grafana 在 127.0.0.1:3300，三个抓取目标都为 up，三个容器共约 80 MB 内存。
+
+验证：
+- 从 Mac 访问域名，只用系统根证书，`/api/status` 返回 200，`setup=true`，站点地址为该域名。
+- 3 种路径写法的初始化 POST 都返回 403。
+- 3300、9090、9901、22 端口从外部都不可达。
+- NSG 仍只有 1 条规则：443，来源为 1 个 /32。
+- 本机 `.local/stage.env` 中的 APP_REF 已改为 45ce2213。
+
+25、50 路的结果见 `e2e/sse-bench/README.md` 的 B 节。
 
 ## 11. 尚未验证
 
