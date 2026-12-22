@@ -1,0 +1,121 @@
+# cosmocai staging edge: TLS termination in front of New API on the VM.
+# Plain pass-through for SSE (no buffering, compression or route timeout).
+# The first-time setup endpoint is locked until the operator unlocks it with
+# `cosmocai unlock-setup` (Envoy runtime key cosmocai.setup_locked; any Envoy
+# restart locks it again).
+static_resources:
+  listeners:
+    - name: https
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8443 }
+      per_connection_buffer_limit_bytes: 1048576
+      filter_chains:
+        - transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                alpn_protocols: ["h2", "http/1.1"]
+                tls_params:
+                  tls_minimum_protocol_version: TLSv1_2
+                tls_certificates:
+                  - certificate_chain: { filename: /etc/envoy/tls/server-chain.pem }
+                    private_key: { filename: /etc/envoy/tls/server.key }
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: cosmocai
+                codec_type: AUTO
+                use_remote_address: true
+                normalize_path: true
+                merge_slashes: true
+                path_with_escaped_slashes_action: UNESCAPE_AND_REDIRECT
+                # Whole-request timeout off: SSE responses may last many minutes.
+                request_timeout: 0s
+                # A stream with no bytes in either direction for 10 minutes is closed.
+                stream_idle_timeout: 600s
+                common_http_protocol_options:
+                  idle_timeout: 3600s
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        text_format_source:
+                          inline_string: "[%START_TIME%] %REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH):64% %PROTOCOL% %RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_SENT%B %DURATION%ms up=%UPSTREAM_HOST%\n"
+                route_config:
+                  name: cosmocai
+                  virtual_hosts:
+                    - name: cosmocai
+                      domains: ["*"]
+                      routes:
+                        - name: setup-locked
+                          match:
+                            safe_regex: { regex: "(?i)^/+api/+(setup|.*%).*" }
+                            headers:
+                              - name: ":method"
+                                string_match: { exact: POST }
+                            runtime_fraction:
+                              default_value: { numerator: 100, denominator: HUNDRED }
+                              runtime_key: cosmocai.setup_locked
+                          direct_response:
+                            status: 403
+                            body:
+                              inline_string: '{"success":false,"message":"Setup is locked on this staging site. The operator must run: stage.sh unlock-setup"}'
+                          response_headers_to_add:
+                            - header: { key: content-type, value: application/json }
+                        - name: app
+                          match: { prefix: "/" }
+                          route:
+                            cluster: newapi
+                            timeout: 0s
+                            # Only retry when the request never reached New API
+                            # (e.g. a replica is draining during a release), so
+                            # a model call is never sent twice.
+                            retry_policy:
+                              retry_on: connect-failure,refused-stream,reset-before-request
+                              num_retries: 2
+                              retry_host_predicate:
+                                - name: envoy.retry_host_predicates.previous_hosts
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
+                              host_selection_retry_max_attempts: 3
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: newapi
+      type: STRICT_DNS
+      # Docker DNS returns every New API replica; a release briefly runs two.
+      dns_refresh_rate: 1s
+      respect_dns_ttl: false
+      connect_timeout: 2s
+      common_lb_config:
+        ignore_new_hosts_until_first_hc: true
+      health_checks:
+        - timeout: 2s
+          interval: 2s
+          no_traffic_interval: 2s
+          unhealthy_threshold: 1
+          healthy_threshold: 1
+          http_health_check:
+            path: /api/status
+      load_assignment:
+        cluster_name: newapi
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: new-api, port_value: 3000 }
+layered_runtime:
+  layers:
+    - name: static
+      static_layer: {}
+    - name: admin
+      admin_layer: {}
+admin:
+  # Published on the VM's loopback only (see docker-compose.yml).
+  address:
+    socket_address: { address: 0.0.0.0, port_value: 9901 }

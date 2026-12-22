@@ -1,0 +1,24 @@
+#cloud-config
+# cosmocai staging VM first boot. Holds no secrets: New API, database and TLS
+# secrets are generated on the VM by bootstrap.sh and stay on its data disk.
+# Values in __DOUBLE_UNDERSCORES__ are filled in by stage.bicep.
+package_update: true
+packages:
+  - git
+  - curl
+  - openssl
+  - docker.io
+  - docker-compose-v2
+  - docker-buildx
+write_files:
+  - path: /etc/cosmocai/stage.env
+    permissions: "0644"
+    content: |
+      CC_FQDN=__FQDN__
+      CC_PUBLIC_IP=__PUBLIC_IP__
+      CC_REPO=__REPO__
+      CC_REF=__REF__
+      CC_TZ=__TZ__
+      CC_DATA=/data/cosmocai
+runcmd:
+  - [bash, -c, "set -e; . /etc/cosmocai/stage.env; if [ ! -d /opt/cosmocai/src/.git ]; then git init -q /opt/cosmocai/src; git -C /opt/cosmocai/src remote add origin \"$CC_REPO\"; git -C /opt/cosmocai/src fetch -q --depth 1 origin \"$CC_REF\"; git -C /opt/cosmocai/src checkout -q --detach FETCH_HEAD; fi; bash /opt/cosmocai/src/deploy/azure-staging/app/bootstrap.sh > /var/log/cosmocai-bootstrap.log 2>&1"]

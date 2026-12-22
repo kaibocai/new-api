@@ -1,0 +1,206 @@
+# cosmocai Azure Staging（个人开发测试，非生产）
+
+用 Bicep 在 Azure 上部署一套可重复、可整体删除的 cosmocai 测试环境：
+- 单节点、按需启动；
+- 只对你确认的来源 IP 开放 HTTPS；
+- 只提供确定性的模拟模型 `mock-chat`，不接真实模型或支付，也不启用 Application Insights。
+
+> 本目录已随开发分支 `e2e/sse-envoy-baseline` 推送到公开 fork；VM 会从该分支上的固定 commit 克隆。
+> 目前完成了本地验证和只读预检，**尚未在 Azure 上部署**；部署需要你再次确认。
+
+## 1. 架构
+
+```mermaid
+flowchart LR
+  C[你的电脑<br/>允许的 IPv4/32] -->|HTTPS 443| PIP[Standard 公网 IP<br/>+ DNS 名称]
+  PIP --> LB[Standard L4 负载均衡]
+  LB --> NSG{NSG：仅 443<br/>且来源在白名单}
+  NSG --> E[VM：Envoy TLS]
+  E --> A[New API]
+  A --> P[(PostgreSQL)]
+  A --> R[(Redis)]
+  A --> M[mock-chat 模拟上游]
+```
+
+- **专用资源组**：所有资源都在 `rg-cosmocai-staging` 中，并带标签 `cosmocai-stage=true`。脚本的所有写操作都显式指定订阅和这个资源组；资源组没有该标签时，脚本拒绝操作。
+- **VM**：Ubuntu 24.04 LTS，Trusted Launch。首次启动时，cloud-init 安装 Docker，从公开 fork 克隆**固定 commit** 的源码，在 VM 上用仓库的 `Dockerfile` 构建 New API，不推送任何镜像。之后用 `app/docker-compose.yml` 启动 Envoy、New API、PostgreSQL、Redis 和 mock。
+- **网络暴露**：
+  - 只有 Envoy 在 VM 网卡上发布 443；PostgreSQL、Redis 和 mock 只在 Docker 内部网络中。
+  - Envoy 管理端口只绑定 VM 的 127.0.0.1。
+  - NSG 不开放 SSH，运维通过 `az vm run-command` 进行。
+- **出站**：VM 访问 apt、GitHub、Docker Hub，统一走负载均衡的出站规则。子网关闭了默认出站。
+
+## 2. 资源与 SKU（估价用）
+
+| 资源 | SKU / 规格 | 东部美国 2 零售价（2026-12 通过 Azure Retail Prices API 查询） |
+|---|---|---|
+| 虚拟机 `cosmocai-stg-vm` | **Standard_B2ms**（2 vCPU / 8 GiB，Linux） | $0.0832 / 小时，仅在运行时计费 |
+| 负载均衡 `cosmocai-stg-lb` | **Standard**（1 条负载均衡规则 + 1 条出站规则） | $0.025 / 小时（前 5 条规则）+ 处理数据 $0.005 / GB |
+| 公网 IP `cosmocai-stg-pip` | **Standard, Static, IPv4** | $0.005 / 小时 |
+| 系统盘 | **Standard SSD E6 LRS**，64 GiB | $4.80 / 月 |
+| 数据盘 `cosmocai-stg-data` | **Standard SSD E4 LRS**，32 GiB | $2.40 / 月 |
+| 磁盘事务 | Standard SSD | $0.002 / 1 万次（测试量下很小） |
+| 快照（可选） | 增量，Standard_LRS | $0.05 / GB·月（按已用量） |
+| VNet、NSG、网卡、自动关机、启动诊断 | — | 无单独费用或可忽略 |
+| 出站流量 | — | 每月前 100 GB 免费（以 Azure 官方带宽定价为准） |
+
+**估算**（按每月 730 小时；以 Azure 定价计算器和账单为准）：
+
+| 用法 | 约每月 |
+|---|---|
+| 资源保留但 VM 停止（负载均衡 + IP + 两块盘） | **$29** |
+| 资源保留，VM 每个工作日运行 8 小时（176 小时） | **$44** |
+| 资源保留，VM 全天运行 | **$90** |
+| 用完即 `destroy`，下次重新部署（例如每月 35 小时） | **约 $4–5** |
+
+上述用法都在 VSE 每月 $150 额度之内。VSE 的 spending limit 保持不变，额度用尽后 Azure 会停用资源，不会产生额外扣款。最大的固定成本是负载均衡（每月约 $18），VM 停止后它仍在计费；长时间不用时请 `destroy`。
+
+## 3. 安全设计
+
+- **来源 IP**：`init --allow-my-ip` 通过 `api.ipify.org` 查询你当前的出口 IPv4，只放行这个 `/32`。比 `/24` 更宽的范围默认会被拒绝。IP 变化后运行 `./stage.sh allow-my-ip`。
+- **密钥**：数据库密码、`SESSION_SECRET` 和 `CRYPTO_SECRET` 都在 VM 首次启动时生成，保存在数据盘的 `/data/cosmocai/secrets.env`（权限 600）。它们不写入 git、Bicep 参数、customData 或部署记录，脚本也不会打印。
+- **TLS（没有域名时的私有测试证书）**：
+  - 首次启动时，VM 生成一张一次性私有 CA，只用它为本机签发一张服务器证书（SAN 为 Azure 分配的 `*.eastus2.cloudapp.azure.com` 名称和公网 IP，有效期 397 天），签完**立即删除 CA 私钥**。
+  - CA 证书带 name constraints，只能用于这一个名称和 IP。因此信任它不会让你信任其他任何站点。
+- **初始化保护**：
+  - `POST /api/setup` 默认被 Envoy 拦截，返回 403。已在本地验证 `//`、`/./`、`..`、大小写、`%73` 编码和 `%2F` 等写法都无法绕过。
+  - 需要初始化时，由你用自己的 Azure 权限运行 `./stage.sh unlock-setup`，然后在浏览器中自己设置管理员用户名和密码。
+  - 15 分钟后会自动重新锁定，Envoy 重启也会重新锁定。初始化完成后，New API 本身也会拒绝再次初始化。
+- **不包含的内容**：本地 18080 / 18083 的数据、账号、Key、兑换码、Ollama 和 qwen 都不会带上云；云端只有空库加 mock-chat 演示渠道和 cosmocai 品牌。
+- **始终关闭**：pprof、Application Insights、真实模型渠道、支付。
+
+## 4. 部署前需要你做的事
+
+1. 安装 Azure CLI（例如 `brew install azure-cli`），并在你自己的终端运行 `az login`。账号、租户和订阅 ID 不需要发到对话里。
+2. 确认订阅（VSE）、区域（默认 `eastus2`）和上面的费用。
+3. VM 只从公开 fork 克隆固定 commit。本目录已经推送；以后修改了本目录，要先提交并推送，再用 `release` 更新或重新部署。
+4. 部署后，信任 CA 证书（见第 6 节），然后自己完成初始化。
+
+## 5. 部署
+
+```bash
+cd deploy/azure-staging
+./stage.sh init --subscription "<订阅名称或 ID>" --allow-my-ip   # 只写入 .local/stage.env（不入库）
+./stage.sh preflight      # 只读：登录、资源提供程序、配额、VM 规格可用性、模板编译、what-if
+./stage.sh deploy --yes   # 创建资源，并等待首次启动完成（安装 Docker 和构建镜像约 15 分钟）
+./stage.sh cert           # 把 CA 证书保存到 .local/，并显示指纹
+./stage.sh unlock-setup   # 允许初始化 15 分钟
+```
+
+`init` 默认使用当前 git HEAD 作为部署的源码 commit，也可以用 `--ref <commit>` 指定；这个 commit 必须已经推送到 origin。`preflight` 和 `deploy` 都会检查这一点。
+
+## 6. 信任证书并访问
+
+`./stage.sh cert` 会显示两份 SHA-256 指纹：一份是从 VM 上读到的，一份是本地保存文件计算出的。两者一致后再信任。
+
+```bash
+CA=deploy/azure-staging/.local/cosmocai-staging-ca.pem
+curl --cacert $CA https://<fqdn>/api/status                    # 命令行验证
+export SSL_CERT_FILE=$CA                                       # Python / OpenAI SDK
+security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db $CA   # 浏览器（macOS 会要求确认）
+```
+
+不再需要时，在「钥匙串访问」里删除这张证书。证书到期或重新签发后，需要重新信任。
+
+完成初始化后，就可以像本地 MVP 一样使用：
+- 在控制台创建兑换码和用户；
+- 用户创建 Key；
+- 首页示例的 `base_url` 是 `https://<fqdn>/v1`，模型是 `mock-chat`。
+
+## 7. 运维
+
+| 命令 | 作用 |
+|---|---|
+| `./stage.sh status` | VM 电源状态、容器状态、源码 commit、初始化与锁定状态、证书到期时间 |
+| `./stage.sh stop` / `start` | 停止并释放 VM（停止计算计费），或重新启动。另有每天 22:00（Central Standard Time）的自动关机 |
+| `./stage.sh release <commit>` | 在 VM 上切换到已推送的 commit 并滚动替换 New API（见第 8 节） |
+| `./stage.sh backup` | 在 VM 上执行 `pg_dump`，保存到数据盘，保留最近 7 份 |
+| `./stage.sh snapshot` | 为数据盘创建增量快照，放在同一资源组 |
+| `./stage.sh logs [service]` | 查看容器日志 |
+| `./stage.sh allow-my-ip` | 把白名单改为你当前的 IPv4/32 |
+| `./stage.sh destroy --confirm rg-cosmocai-staging` | 删除整个资源组（包括 VM、磁盘、快照、IP、负载均衡），不影响其他资源 |
+
+**剩余费用边界**：`destroy` 之后，这个环境不再产生任何费用。只要资源组还在，即使 VM 已停止，每月仍有约 $29 的固定费用。
+
+**恢复数据库**：在 VM 上运行 `cosmocai restore-db <dump> --yes`。期间 New API 会短暂停止。
+
+**整盘恢复**：用快照新建磁盘，替换 `cosmocai-stg-data` 后重新部署。
+
+## 8. SSE 与发布
+
+- **Envoy**：
+  - 路由超时为 0，没有缓冲或压缩过滤器；
+  - 一个流在任何方向都没有数据超过 10 分钟才会被关闭；
+  - 负载均衡的 TCP 空闲超时为 30 分钟，并启用 TCP reset。
+- **重试**：Envoy 只在请求**尚未到达** New API 时重试（`connect-failure`、`refused-stream`、`reset-before-request`），所以同一次模型调用不会被发送两次。
+- **发布（`release` / `roll`）**：
+  1. 先构建新镜像，启动第二个 New API 副本；
+  2. 等它通过健康检查，并被 Envoy 纳入转发；
+  3. 再向旧副本发送 SIGTERM。New API 会停止接收新连接，在途 SSE 最多有 120 秒完成，之后旧副本被删除。
+- **单节点的限制**：
+  - VM 重启、停止、宿主机维护，以及 Envoy、PostgreSQL 配置变更（需要 `cosmocai restart-envoy` 或 `up`），都会中断在途流，并有短暂不可用。
+  - 超过 120 秒的流在发布时会被截断。
+  - 发布期间会短暂运行两个 New API 副本。
+  - 负载均衡探针是 TCP 443，只能检测 Envoy 是否在监听。
+
+## 9. 数据与备份；与以后双节点的差别
+
+本版选择“同一台 VM 上的 PostgreSQL 15 和 Redis 7 容器，数据放在独立的 Standard SSD 数据盘上”：
+- 成本最低，没有额外托管服务费，也没有额外的网络暴露面；
+- 恢复手段有 `pg_dump`（逻辑备份）和数据盘增量快照（整盘）两种；
+- 数据盘是独立资源，VM 重建后仍可挂回，密钥和证书也在上面；
+- Redis 只作缓存，不持久化。
+
+以后做双节点和 drain 演练时需要改为：
+- 数据库：PostgreSQL 迁到 **Azure Database for PostgreSQL Flexible Server**（私有 VNet 接入，自带时间点恢复），用 `pg_dump` / `pg_restore` 迁移；
+- 缓存：Redis 改为 **Azure Managed Redis**（私有终结点）；
+- 密钥：从数据盘移到 **Key Vault**，两台 VM 通过托管身份读取；
+- 证书：每台节点需要相同的证书；
+- 发布：负载均衡后端池里放两台 VM，发布时先让一台的健康探针失败以排空流量，再替换。这些都会增加每月费用，本版没有启用。
+
+## 10. 本地验证（已完成）
+
+在本机用同一份 `app/docker-compose.yml`、`app/envoy.yaml` 和 `app/cosmocai` 起了一个隔离栈（HTTPS 127.0.0.1:18443），运行 `localtest.py`，测完已删除。结果：
+
+| 检查 | 结果 |
+|---|---|
+| TLS | 用私有 CA 严格验证时 200；用系统公共根证书时被拒绝（证书链中有自签名证书）。CA 含 name constraints（只允许该名称和 IP），CA 私钥已删除 |
+| 初始化锁 | 9 种路径写法提交**真实有效的**初始化数据：8 种返回 403，`/api%2Fsetup` 被重定向到 `/api/setup` 后同样被拦截；之后站点仍未初始化。`GET /api/setup` 保持开放 |
+| 解锁后初始化 | 成功；重新锁定后 `POST /api/setup` 再次返回 403 |
+| SDK 流式（`SSL_CERT_FILE` + 官方 openai SDK） | mock-chat 收到 26 段，首段 0.19 s，最后一段 2.16 s，`stop`，有 usage |
+| 超过 15 秒的流 | 40 段，持续 17.8 s，内容完整，`stop` |
+| 发布时的在途流 | 一个 40 段、持续 39.3 s 的流在发布期间**完整结束**；发布期间另外发出的 15 个请求全部成功；副本已替换；新增消费日志 16 条，与成功请求数相同，**没有重复计费** |
+| 首次启动 | 生成密钥、签发证书、写入演示渠道和品牌后，New API 自动重启一次，mock-chat 立即可用 |
+| 品牌 | 站点名为 cosmocai，Logo 为 data URI；首页示例为 `https://<fqdn>/v1`，只列出 mock-chat |
+| 端口暴露 | 只有 Envoy 的 HTTPS 端口和仅限本机回环的管理端口；PostgreSQL、Redis、mock 都没有发布 |
+| 备份与证书命令 | `backup` 生成 136 KB 的 dump；`cert` 输出 CA 证书、指纹和 SAN |
+| Bicep | 官方 Bicep v0.50.24 `build` 和 `lint` 均无警告 |
+| cloud-init | Ubuntu 24.04 官方 cloud-init 26.2 `schema` 校验通过；所需的 docker.io 29.1、docker-compose-v2 2.40 和 docker-buildx 0.30 都在 noble 软件源中 |
+
+复现方法见 `localtest.py` 文件头部（会占用本地测试栈的初始化，只对一次性栈运行）。
+
+## 11. 尚未验证（需要真实部署）
+
+- Azure 侧：订阅配额、B2ms 在 eastus2 的可用性、what-if 结果、实际部署、负载均衡和 NSG 的放行与拦截效果、出站规则下的软件包和镜像下载、在 B2ms 上构建镜像的耗时。
+- VM 上的 Linux 部分：
+  - 数据盘识别与格式化；
+  - 以 root 运行脚本（证书私钥属主为 101）；
+  - `systemd-run` 15 分钟后自动重新锁定；
+  - `release` 的 git 拉取流程（滚动替换本身已在本地验证）；
+  - 自动关机。
+- 经过真实公网和负载均衡的长流、30 分钟空闲超时、macOS 钥匙串信任私有 CA 后的浏览器访问。
+
+## 12. 文件
+
+| 文件 | 作用 |
+|---|---|
+| `main.bicep` | 订阅级入口：创建带标签的专用资源组，并调用 `stage.bicep` |
+| `stage.bicep` | NSG、VNet、公网 IP、负载均衡（含出站规则）、网卡、数据盘、VM、自动关机 |
+| `cloud-init.yaml` | 首次启动：安装 Docker，克隆固定 commit，运行 `bootstrap.sh`；不含密钥 |
+| `app/bootstrap.sh` | 挂载数据盘，安装 `cosmocai` 命令，启动服务 |
+| `app/cosmocai` | VM 上的运维命令：up、status、release、roll、锁定与解锁初始化、cert、backup、restore-db、logs |
+| `app/docker-compose.yml` / `app/envoy.yaml` | 应用栈与 Envoy（TLS、初始化锁、SSE 设置、安全重试、健康检查） |
+| `app/home.html` | staging 版首页（cosmocai 品牌，只有 mock-chat，说明如何信任私有 CA） |
+| `stage.sh` | 本机运维脚本（需要 Azure CLI），用法见本文 |
+| `localtest.py` | 本地验收测试 |
+| `.local/`（不入库） | 订阅名或 ID、来源 IP、SSH 密钥、CA 证书副本 |

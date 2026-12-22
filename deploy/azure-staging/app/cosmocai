@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# cosmocai staging operations on the VM (run as root, normally through
+# `stage.sh <command>`, which uses `az vm run-command`). Never prints secrets.
+#
+#   cosmocai up                    build if needed, start, seed demo data (idempotent)
+#   cosmocai status                containers, app version, setup lock, certificate
+#   cosmocai release <git-ref>     check out a ref of the fork, then roll New API
+#   cosmocai roll                  rebuild and replace New API while in-flight streams drain
+#   cosmocai unlock-setup [min]    allow first-time setup for <min> minutes (default 15)
+#   cosmocai lock-setup            lock setup again
+#   cosmocai cert                  print the private CA certificate and fingerprints
+#   cosmocai backup                pg_dump to $CC_DATA/backups (keeps the newest 7)
+#   cosmocai restore-db <file> --yes   replace the database from a backup (short outage)
+#   cosmocai restart-envoy         reload edge config (interrupts in-flight streams)
+#   cosmocai logs [service] [lines]
+#
+# Settings come from /etc/cosmocai/stage.env (written by cloud-init) and the
+# environment: CC_FQDN, CC_PUBLIC_IP, CC_DATA, CC_PROJECT, CC_HTTPS_BIND,
+# CC_ENVOY_ADMIN_PORT, CC_PUBLIC_PORT.
+set -euo pipefail
+
+[ -r /etc/cosmocai/stage.env ] && . /etc/cosmocai/stage.env
+APP="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" && pwd)"
+SRC="$(cd "$APP/../../.." && pwd)"
+CC_DATA="${CC_DATA:-/data/cosmocai}"
+CC_PROJECT="${CC_PROJECT:-cosmocai}"
+ADMIN_PORT="${CC_ENVOY_ADMIN_PORT:-9901}"
+SECRETS="$CC_DATA/secrets.env"
+TLS="$CC_DATA/tls"
+export CC_DATA
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'cosmocai: %s\n' "$*" >&2; exit 1; }
+
+compose() { docker compose -p "$CC_PROJECT" -f "$APP/docker-compose.yml" --env-file "$SECRETS" "$@"; }
+
+ensure_secrets() {
+  mkdir -p "$CC_DATA"
+  [ -s "$SECRETS" ] && return 0
+  umask 077
+  {
+    echo "CC_DATA=$CC_DATA"
+    echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
+    echo "SESSION_SECRET=$(openssl rand -hex 32)"
+    echo "CRYPTO_SECRET=$(openssl rand -hex 32)"
+  } > "$SECRETS"
+  say "generated local secrets in $SECRETS (mode 600, never printed)"
+}
+
+# A single-purpose private CA signs one server certificate and its private key
+# is deleted right away, so trusting ca.pem cannot vouch for anything else. The
+# CA is also name-constrained to this host name and IP.
+ensure_tls() {
+  [ -s "$TLS/server-chain.pem" ] && return 0
+  [ -n "${CC_FQDN:-}" ] || die "CC_FQDN is not set"
+  local ipsan="" ipnc=""
+  if [ -n "${CC_PUBLIC_IP:-}" ]; then ipsan=",IP:$CC_PUBLIC_IP"; ipnc=",permitted;IP:$CC_PUBLIC_IP/255.255.255.255"; fi
+  local work; work="$(mktemp -d)"
+  umask 077
+  mkdir -p "$TLS"
+  cat > "$work/ca.cnf" <<EOF
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = cosmocai staging private CA ($(date -u +%Y-%m-%d))
+O = cosmocai staging (test only)
+[ext]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+nameConstraints = critical,permitted;DNS:$CC_FQDN$ipnc
+EOF
+  cat > "$work/srv.cnf" <<EOF
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:$CC_FQDN$ipsan
+authorityKeyIdentifier = keyid
+subjectKeyIdentifier = hash
+EOF
+  openssl ecparam -name prime256v1 -genkey -noout -out "$work/ca.key"
+  openssl req -new -x509 -key "$work/ca.key" -days 730 -config "$work/ca.cnf" -extensions ext -out "$TLS/ca.pem"
+  openssl ecparam -name prime256v1 -genkey -noout -out "$TLS/server.key"
+  openssl req -new -key "$TLS/server.key" -subj "/CN=$CC_FQDN" -out "$work/srv.csr"
+  openssl x509 -req -in "$work/srv.csr" -CA "$TLS/ca.pem" -CAkey "$work/ca.key" -CAcreateserial \
+    -days 397 -extfile "$work/srv.cnf" -out "$TLS/server.crt" 2>/dev/null
+  rm -rf "$work" "$TLS/ca.srl"
+  cat "$TLS/server.crt" "$TLS/ca.pem" > "$TLS/server-chain.pem"
+  chmod 644 "$TLS/ca.pem" "$TLS/server.crt" "$TLS/server-chain.pem"
+  chmod 400 "$TLS/server.key"
+  # Envoy runs as uid 101 inside its container.
+  if [ "$(uname -s)" = Linux ]; then chown 101:101 "$TLS/server.key"; fi
+  chmod 755 "$TLS"
+  say "issued TLS certificate for $CC_FQDN${CC_PUBLIC_IP:+ / $CC_PUBLIC_IP} (CA key destroyed)"
+}
+
+health_of() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null || echo gone; }
+
+wait_healthy() {
+  local id="$1" i
+  for i in $(seq 1 300); do
+    [ "$(health_of "$id")" = healthy ] && return 0
+    sleep 2
+  done
+  die "container ${id:0:12} did not become healthy"
+}
+
+psql_app() { compose exec -T postgres psql -U newapi -d newapi -v ON_ERROR_STOP=1 "$@"; }
+
+seed() {
+  local i
+  for i in $(seq 1 60); do
+    [ "$(psql_app -At -c "SELECT to_regclass('public.channels') IS NOT NULL AND to_regclass('public.options') IS NOT NULL" 2>/dev/null)" = t ] && break
+    sleep 2
+  done
+  local fresh
+  fresh="$(psql_app -At -c "SELECT NOT EXISTS (SELECT 1 FROM channels)")"
+  psql_app -q -f - < "$SRC/e2e/local-mvp/seed.sql"
+  local base="https://${CC_FQDN:-localhost}"
+  [ -n "${CC_PUBLIC_PORT:-}" ] && [ "$CC_PUBLIC_PORT" != 443 ] && base="$base:$CC_PUBLIC_PORT"
+  local home logo
+  home="$(sed "s#__CC_BASE_URL__#$base#g" "$APP/home.html")"
+  logo="data:image/svg+xml;base64,$(base64 < "$SRC/e2e/local-mvp/branding/logo.svg" | tr -d '\n')"
+  # Branding is only inserted when absent, so changes made later in the
+  # console are kept.
+  psql_app -q -v home="$home" -v logo="$logo" -f - <<'SQL'
+INSERT INTO options (key, value) VALUES ('SystemName', 'cosmocai') ON CONFLICT (key) DO NOTHING;
+INSERT INTO options (key, value) VALUES ('Logo', :'logo') ON CONFLICT (key) DO NOTHING;
+INSERT INTO options (key, value) VALUES ('HomePageContent', :'home') ON CONFLICT (key) DO NOTHING;
+SQL
+  if [ "$fresh" = t ]; then
+    # First boot only (no channel existed): load the demo data now instead of
+    # waiting for the 60 s cache refresh. No users or traffic exist yet.
+    compose restart new-api >/dev/null
+    for id in $(compose ps -q new-api); do wait_healthy "$id"; done
+    say "demo channel (mock-chat) and cosmocai branding loaded"
+  else
+    say "demo channel (mock-chat) and cosmocai branding present; changes load within 60 s"
+  fi
+}
+
+cmd_up() {
+  ensure_secrets
+  ensure_tls
+  mkdir -p "$CC_DATA/postgres" "$CC_DATA/backups"
+  compose build new-api
+  compose up -d
+  local id
+  for id in $(compose ps -q new-api); do wait_healthy "$id"; done
+  seed
+  cmd_status
+}
+
+cmd_roll() {
+  local old new id count
+  old="$(compose ps -q new-api)"
+  [ -n "$old" ] || die "New API is not running; use: cosmocai up"
+  count="$(printf '%s\n' "$old" | wc -l | tr -d ' ')"
+  compose build new-api
+  compose up -d --no-deps --no-recreate --scale "new-api=$((count + 1))" new-api
+  new=""
+  for id in $(compose ps -q new-api); do
+    printf '%s\n' "$old" | grep -q "^$id$" || new="$id"
+  done
+  [ -n "$new" ] || die "no new replica was started"
+  say "new replica ${new:0:12} starting; waiting for it to become healthy"
+  wait_healthy "$new"
+  # Envoy health-checks every 2 s and ignores new hosts until the first pass.
+  sleep 5
+  for id in $old; do
+    say "draining replica ${id:0:12} (in-flight streams get up to 120 s)"
+    docker stop -t 130 "$id" >/dev/null
+    docker rm "$id" >/dev/null
+  done
+  say "roll complete: serving from ${new:0:12}"
+}
+
+cmd_release() {
+  local ref="${1:-}" before
+  [ -n "$ref" ] || die "usage: cosmocai release <git-ref>"
+  before="$(git -C "$SRC" rev-parse HEAD)"
+  git -C "$SRC" fetch --quiet origin "$ref"
+  git -C "$SRC" checkout --quiet --detach FETCH_HEAD
+  say "source: ${before:0:12} -> $(git -C "$SRC" rev-parse --short=12 HEAD)"
+  cmd_roll
+  seed
+  if ! git -C "$SRC" diff --quiet "$before" HEAD -- deploy/azure-staging/app/envoy.yaml deploy/azure-staging/app/docker-compose.yml; then
+    say "NOTE: envoy.yaml or docker-compose.yml changed. Apply with 'cosmocai restart-envoy' (interrupts in-flight streams)"
+    say "      or 'cosmocai up' for other services."
+  fi
+}
+
+runtime_set() { curl -fsS -o /dev/null -X POST "http://127.0.0.1:$ADMIN_PORT/runtime_modify?cosmocai.setup_locked=$1"; }
+
+setup_lock_state() {
+  local value
+  value="$(curl -fsS "http://127.0.0.1:$ADMIN_PORT/runtime?format=json" 2>/dev/null | grep -o '"cosmocai.setup_locked"[^}]*"final_value": *"[0-9]*"' | grep -o '[0-9]*"$' | tr -d '"' || true)"
+  if [ "$value" = 0 ]; then echo unlocked; else echo locked; fi
+}
+
+cmd_unlock_setup() {
+  local minutes="${1:-15}"
+  case "$minutes" in *[!0-9]*|'') die "minutes must be a number";; esac
+  runtime_set 0
+  if command -v systemd-run >/dev/null 2>&1; then
+    systemd-run --quiet --unit "cosmocai-relock-$(date +%s)" --on-active="${minutes}m" "$APP/cosmocai" lock-setup
+    say "setup unlocked; it locks again automatically in $minutes minutes (or on any Envoy restart)"
+  else
+    say "setup unlocked; no systemd here, run 'cosmocai lock-setup' when done"
+  fi
+}
+
+cmd_cert() {
+  [ -s "$TLS/ca.pem" ] || die "no certificate yet"
+  say "-----8<----- cosmocai staging CA (public certificate, safe to share)"
+  cat "$TLS/ca.pem"
+  say "-----8<-----"
+  say "CA      $(openssl x509 -in "$TLS/ca.pem" -noout -fingerprint -sha256)"
+  say "server  $(openssl x509 -in "$TLS/server.crt" -noout -fingerprint -sha256)"
+  say "server  $(openssl x509 -in "$TLS/server.crt" -noout -enddate)"
+  say "server  $(openssl x509 -in "$TLS/server.crt" -noout -ext subjectAltName | tail -1 | sed 's/^ *//')"
+}
+
+cmd_status() {
+  compose ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'
+  say "source:  $(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+  say "setup:   $(compose exec -T postgres psql -U newapi -d newapi -At -c "SELECT CASE WHEN EXISTS (SELECT 1 FROM users WHERE role >= 100) THEN 'initialized' ELSE 'NOT initialized' END" 2>/dev/null || echo unknown), endpoint $(setup_lock_state)"
+  [ -s "$TLS/server.crt" ] && say "cert:    $(openssl x509 -in "$TLS/server.crt" -noout -enddate)"
+  if command -v df >/dev/null; then say "data:    $(df -h "$CC_DATA" | awk 'NR==2 {print $3" used of "$2}')"; fi
+}
+
+cmd_backup() {
+  local out="$CC_DATA/backups/newapi-$(date -u +%Y%m%dT%H%M%SZ).dump"
+  mkdir -p "$CC_DATA/backups"
+  umask 077
+  compose exec -T postgres pg_dump -U newapi -d newapi -Fc > "$out"
+  ls -1t "$CC_DATA"/backups/newapi-*.dump | tail -n +8 | xargs -r rm -f
+  say "backup: $out ($(du -h "$out" | cut -f1)); kept: $(ls -1 "$CC_DATA"/backups/newapi-*.dump | wc -l | tr -d ' ')"
+}
+
+cmd_restore_db() {
+  local file="${1:-}"
+  [ -s "$file" ] && [ "${2:-}" = --yes ] || die "usage: cosmocai restore-db <dump file> --yes"
+  compose stop new-api
+  compose exec -T postgres pg_restore -U newapi -d newapi --clean --if-exists --no-owner < "$file"
+  compose start new-api
+  say "restored $file"
+}
+
+case "${1:-status}" in
+  up) cmd_up ;;
+  status) cmd_status ;;
+  roll) cmd_roll ;;
+  release) shift; cmd_release "$@" ;;
+  unlock-setup) shift; cmd_unlock_setup "$@" ;;
+  lock-setup) runtime_set 100; say "setup locked" ;;
+  cert) cmd_cert ;;
+  backup) cmd_backup ;;
+  restore-db) shift; cmd_restore_db "$@" ;;
+  restart-envoy) compose up -d --force-recreate envoy; say "envoy restarted (setup is locked again)" ;;
+  logs) compose logs --tail "${3:-100}" ${2:+"$2"} ;;
+  seed) seed ;;
+  *) sed -n '2,20p' "$0"; exit 2 ;;
+esac

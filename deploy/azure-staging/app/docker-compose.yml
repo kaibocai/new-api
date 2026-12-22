@@ -1,0 +1,85 @@
+# cosmocai staging app stack on the single VM. Driven by the `cosmocai`
+# script next to this file, which supplies the env file with the generated
+# secrets (never stored in git or in Azure deployment metadata).
+# Only Envoy publishes ports: HTTPS on the VM NIC (NSG limits sources) and its
+# admin API on the VM loopback. PostgreSQL, Redis and the mock stay on the
+# private compose network.
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+services:
+  new-api:
+    build:
+      context: ../../..
+      dockerfile: Dockerfile
+    image: cosmocai/new-api:${CC_IMAGE_TAG:-staging}
+    environment:
+      - SQL_DSN=postgresql://newapi:${POSTGRES_PASSWORD:?missing secrets}@postgres:5432/newapi
+      - REDIS_CONN_STRING=redis://redis:6379
+      - SESSION_SECRET=${SESSION_SECRET:?missing secrets}
+      - CRYPTO_SECRET=${CRYPTO_SECRET:?missing secrets}
+      - ERROR_LOG_ENABLED=true
+      - NODE_NAME=cosmocai-staging
+      - TZ=${CC_TZ:-UTC}
+      # In-flight SSE streams get this long to finish when a replica stops.
+      - SHUTDOWN_TIMEOUT_SECONDS=120
+    stop_grace_period: 130s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status | grep -q success"]
+      interval: 3s
+      timeout: 3s
+      retries: 100
+    logging: *logging
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: newapi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing secrets}
+      POSTGRES_DB: newapi
+    volumes:
+      - ${CC_DATA:?missing CC_DATA}/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U newapi -d newapi"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    logging: *logging
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    logging: *logging
+    restart: unless-stopped
+
+  # Deterministic OpenAI-compatible mock (no real model). Its fault and stats
+  # endpoints are reachable only inside this network.
+  mock-upstream:
+    image: python:3.12-alpine
+    command: ["python", "-u", "/app/mock_upstream.py"]
+    volumes:
+      - ../../../e2e/sse-envoy/mock_upstream.py:/app/mock_upstream.py:ro
+    logging: *logging
+    restart: unless-stopped
+
+  envoy:
+    image: envoyproxy/envoy:v1.32.3
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "warn"]
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ${CC_DATA}/tls:/etc/envoy/tls:ro
+    ports:
+      - "${CC_HTTPS_BIND:-0.0.0.0:443}:8443"
+      - "127.0.0.1:${CC_ENVOY_ADMIN_PORT:-9901}:9901"
+    depends_on:
+      - new-api
+    logging: *logging
+    restart: unless-stopped
