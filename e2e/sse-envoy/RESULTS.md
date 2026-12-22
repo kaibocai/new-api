@@ -1,13 +1,13 @@
 # SSE baseline results — direct vs Envoy (local, mock upstream)
 
-Source: `e2e/sse-envoy/results/run-20261221T200306Z.json` (git-ignored raw output,
-second full run). The first full run (`run-20261221T193349Z.json`) gave the same
-numbers within ±10 ms on every metric and identical accounting. A third,
-shortened run (`REPEAT=1 SLOW_CHUNKS=3`, `run-20261221T200555Z.json`) only
-checked that the env overrides reach the runner; it is not a full baseline.
+Source: the second full run of `run.sh`. Raw runner output is written to the
+git-ignored `results/` directory and is not published. The first full run gave
+the same numbers within ±10 ms on every metric and identical accounting. A third,
+shortened run (`REPEAT=1 SLOW_CHUNKS=3`) only checked that the env overrides
+reach the runner; it is not a full baseline.
 
 Environment: branch `e2e/sse-envoy-baseline` at `712452ffe` (+ this harness,
-uncommitted), New API built from that checkout with `Dockerfile.dev`,
+later committed on the same branch), New API built from that checkout with `Dockerfile.dev`,
 PostgreSQL 15-alpine, Redis 7-alpine, Envoy v1.32.3, Docker Desktop 28.0.4
 (macOS, 16 vCPU). HTTP/1.1 everywhere, client inside the compose network.
 Single runs per path except `normal` (3 each); no load test.
