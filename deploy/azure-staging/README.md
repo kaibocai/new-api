@@ -41,7 +41,7 @@ flowchart LR
 | 数据盘 `cosmocai-stg-data` | **Standard SSD E4 LRS**，32 GiB | $2.40 / 月 |
 | 磁盘事务 | Standard SSD | $0.002 / 1 万次（测试量下很小） |
 | 快照（可选） | 增量，Standard_LRS | $0.05 / GB·月（按已用量） |
-| VNet、NSG、网卡、自动关机、启动诊断 | — | 无单独费用或可忽略 |
+| VNet、NSG、网卡、启动诊断 | — | 无单独费用或可忽略 |
 | 出站流量 | — | 每月前 100 GB 免费（以 Azure 官方带宽定价为准） |
 
 **估算**（按每月 730 小时；以 Azure 定价计算器和账单为准）：
@@ -75,9 +75,7 @@ flowchart LR
 2. 确认订阅（VSE）、区域（默认 `eastus2`）和上面的费用。
 3. VM 只从公开 fork 克隆固定 commit。本目录已经推送；以后修改了本目录，要先提交并推送，再用 `release` 更新或重新部署。
 4. 部署后，信任 CA 证书（见第 6 节），然后自己完成初始化。
-5. 订阅中 `Microsoft.DevTestLab` 资源提供程序尚未注册，而每日自动关机需要它。部署前需要二选一：
-   - 授权注册（免费，只是启用这个资源类型）：自己运行 `az provider register -n Microsoft.DevTestLab`，或允许部署时自动注册；
-   - 不用自动关机：从 `stage.bicep` 去掉 `Microsoft.DevTestLab/schedules` 资源，以后只靠 `./stage.sh stop` 停机，需要自己记得停。
+5. **没有自动关机**（按你的选择，不注册 `Microsoft.DevTestLab`）。用完一定要运行 `./stage.sh stop` 释放 VM，否则 VM 会一直按小时计费（24/7 约 $90/月）。
 
 ## 5. 部署
 
@@ -115,7 +113,7 @@ security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keych
 | 命令 | 作用 |
 |---|---|
 | `./stage.sh status` | VM 电源状态、容器状态、源码 commit、初始化与锁定状态、证书到期时间 |
-| `./stage.sh stop` / `start` | 停止并释放 VM（停止计算计费），或重新启动。另有每天 22:00（Central Standard Time）的自动关机 |
+| `./stage.sh stop` / `start` | 停止并释放 VM（deallocate，停止计算计费），或重新启动。**没有自动关机**，用完要手动 stop |
 | `./stage.sh release <commit>` | 在 VM 上切换到已推送的 commit 并滚动替换 New API（见第 8 节） |
 | `./stage.sh backup` | 在 VM 上执行 `pg_dump`，保存到数据盘，保留最近 7 份 |
 | `./stage.sh snapshot` | 为数据盘创建增量快照，放在同一资源组 |
@@ -209,7 +207,6 @@ security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keych
   - 以 root 运行脚本（证书私钥属主为 101）；
   - `systemd-run` 15 分钟后自动重新锁定；
   - `release` 的 git 拉取流程（滚动替换本身已在本地验证）；
-  - 自动关机。
 - 经过真实公网和负载均衡的长流、30 分钟空闲超时、macOS 钥匙串信任私有 CA 后的浏览器访问。
 
 ## 12. 文件
@@ -217,7 +214,7 @@ security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keych
 | 文件 | 作用 |
 |---|---|
 | `main.bicep` | 订阅级入口：创建带标签的专用资源组，并调用 `stage.bicep` |
-| `stage.bicep` | NSG、VNet、公网 IP、负载均衡（含出站规则）、网卡、数据盘、VM、自动关机 |
+| `stage.bicep` | NSG、VNet、公网 IP、负载均衡（含出站规则）、网卡、数据盘、VM |
 | `cloud-init.yaml` | 首次启动：安装 Docker，克隆固定 commit，运行 `bootstrap.sh`；不含密钥 |
 | `app/bootstrap.sh` | 挂载数据盘，安装 `cosmocai` 命令，启动服务 |
 | `app/cosmocai` | VM 上的运维命令：up、status、release、roll、锁定与解锁初始化、cert、backup、restore-db、logs |

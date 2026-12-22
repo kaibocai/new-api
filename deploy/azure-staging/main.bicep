@@ -26,10 +26,6 @@ param adminUsername string = 'ccadmin'
 param vmSize string = 'Standard_B2ms'
 param dataDiskSizeGB int = 32
 
-@description('Daily automatic shutdown (deallocation) time, HHmm, in autoShutdownTimeZone.')
-param autoShutdownTime string = '2200'
-param autoShutdownTimeZone string = 'Central Standard Time'
-
 @description('Time zone for New API logs inside the containers.')
 param appTimeZone string = 'America/Chicago'
 
@@ -60,8 +56,6 @@ module stage 'stage.bicep' = {
     adminUsername: adminUsername
     vmSize: vmSize
     dataDiskSizeGB: dataDiskSizeGB
-    autoShutdownTime: autoShutdownTime
-    autoShutdownTimeZone: autoShutdownTimeZone
     appTimeZone: appTimeZone
     dnsLabel: 'cosmocai-stg-${uniqueString(subscription().id, resourceGroupName)}'
   }

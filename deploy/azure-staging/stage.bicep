@@ -13,8 +13,6 @@ param appRepo string
 param appRef string
 param vmSize string
 param dataDiskSizeGB int
-param autoShutdownTime string
-param autoShutdownTimeZone string
 param appTimeZone string
 param dnsLabel string
 param adminUsername string
@@ -224,20 +222,6 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
     diagnosticsProfile: {
       bootDiagnostics: { enabled: true }
     }
-  }
-}
-
-resource autoShutdown 'Microsoft.DevTestLab/schedules@2018-09-15' = {
-  name: 'shutdown-computevm-${vmName}'
-  location: location
-  tags: tags
-  properties: {
-    status: 'Enabled'
-    taskType: 'ComputeVmShutdownTask'
-    dailyRecurrence: { time: autoShutdownTime }
-    timeZoneId: autoShutdownTimeZone
-    targetResourceId: vm.id
-    notificationSettings: { status: 'Disabled' }
   }
 }
 

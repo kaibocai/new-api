@@ -85,7 +85,7 @@ deploy_params() {
   printf '%s\n' \
     "location=$LOCATION" "resourceGroupName=$RG" "allowedSourceCidrs=$cidrs_json" \
     "sshPublicKey=$(cat "$LOCAL/id_ed25519.pub")" "appRepo=$APP_REPO" "appRef=$APP_REF" \
-    "vmSize=$VM_SIZE" "autoShutdownTime=$SHUTDOWN_TIME" "autoShutdownTimeZone=$SHUTDOWN_TZ"
+    "vmSize=$VM_SIZE"
 }
 
 run_deployment() {
@@ -132,8 +132,6 @@ ALLOWED_CIDRS='$allow'
 APP_REPO='https://github.com/kaibocai/new-api.git'
 APP_REF='$ref'
 VM_SIZE='Standard_B2ms'
-SHUTDOWN_TIME='2200'
-SHUTDOWN_TZ='Central Standard Time'
 EOF
   [ -s "$LOCAL/id_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C cosmocai-staging -f "$LOCAL/id_ed25519"
   say "wrote $CONF (region $loc, HTTPS allowed from $allow, source $ref)"
@@ -145,11 +143,11 @@ cmd_preflight() {
   local state
   say "subscription: $(az_ account show --query '{name:name, state:state}' -o tsv | tr '\t' ' ')"
   local ns reg blocked=0 restrictions
-  for ns in Microsoft.Compute Microsoft.Network Microsoft.DevTestLab; do
+  for ns in Microsoft.Compute Microsoft.Network; do
     reg="$(az_ provider show -n "$ns" --query registrationState -o tsv)"
     say "provider $ns: $reg"
     if [ "$reg" != Registered ]; then
-      say "  -> not registered. The deployment would register it (free; needed for: ${ns#Microsoft.})."
+      say "  -> not registered. The deployment would register it automatically."
       say "     Confirm first, or register it yourself: az provider register -n $ns"
     fi
   done
