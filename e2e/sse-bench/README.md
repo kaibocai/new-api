@@ -76,7 +76,7 @@ Ctrl-C 会中止运行，已测结果照常写入。
 
 ### B. Azure Staging
 
-路径：Mac → 公网 HTTPS（Let's Encrypt）→ Azure L4 LB → Envoy → New API → mock-chat，B2ms 单节点。测试客户 `stgtest58a07d` 是通过正常注册创建的普通用户，额度由站点管理员在后台增加 $12。
+路径：Mac → 公网 HTTPS（Let's Encrypt）→ Azure L4 LB → Envoy → New API → mock-chat，B2ms 单节点。测试客户 `stgtest<随机后缀>` 是通过正常注册创建的普通用户，额度由站点管理员在后台增加 $12。
 
 | 并发 | 成功 / 完整 / 有序 | 真实重叠 | 响应头 p50（ms） | TTFT p50 / p95（ms） | 事件间隔 p50 / p95 / max（ms） | 扣费 = 应扣，日志数 |
 |---|---|---|---|---|---|---|
