@@ -1,0 +1,79 @@
+# Isolated local SSE baseline: New API (built from this checkout) direct vs via Envoy.
+# Test-only; not used by any default deployment. See README.md.
+name: newapi-sse-e2e
+
+services:
+  new-api:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.dev
+    image: newapi-sse-e2e/new-api:local
+    environment:
+      - SQL_DSN=postgresql://e2e:e2e-local-only@postgres:5432/newapi
+      - REDIS_CONN_STRING=redis://redis:6379
+      - SESSION_SECRET=e2e-local-only-session-secret
+      - BATCH_UPDATE_ENABLED=false
+      - ERROR_LOG_ENABLED=true
+      - NODE_NAME=sse-e2e
+      - TZ=UTC
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status | grep -q success"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: e2e
+      POSTGRES_PASSWORD: e2e-local-only
+      POSTGRES_DB: newapi
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U e2e -d newapi"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+
+  mock-upstream:
+    image: python:3.12-alpine
+    command: ["python", "-u", "/app/mock_upstream.py"]
+    volumes:
+      - ./mock_upstream.py:/app/mock_upstream.py:ro
+
+  envoy:
+    image: envoyproxy/envoy:v1.32.3
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "warn"]
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+    depends_on:
+      - new-api
+
+  runner:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM python:3.12-alpine
+        RUN apk add --no-cache postgresql-client
+    image: newapi-sse-e2e/runner:local
+    profiles: ["runner"]
+    environment:
+      - PGHOST=postgres
+      - PGUSER=e2e
+      - PGPASSWORD=e2e-local-only
+      - PGDATABASE=newapi
+      # Optional overrides passed through from the host shell.
+      - REPEAT
+      - SLOW_CHUNKS
+      - SLOW_INTERVAL_MS
+    volumes:
+      - ./runner.py:/app/runner.py:ro
+      - ./results:/results
+    working_dir: /app

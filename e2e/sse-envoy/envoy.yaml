@@ -1,0 +1,46 @@
+# Local-only Envoy used by the SSE baseline. Plain pass-through to New API:
+# no buffer/compression filters, so it should stream as-is.
+static_resources:
+  listeners:
+    - name: newapi
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 10000 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: newapi
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                route_config:
+                  virtual_hosts:
+                    - name: newapi
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route:
+                            cluster: newapi
+                            # Envoy's default route timeout is 15s for the whole
+                            # response, which would cut long SSE streams.
+                            timeout: 0s
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: newapi
+      type: STRICT_DNS
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: newapi
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: new-api, port_value: 3000 }
+admin:
+  address:
+    socket_address: { address: 0.0.0.0, port_value: 9901 }

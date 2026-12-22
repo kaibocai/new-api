@@ -1,0 +1,92 @@
+# Local, hands-on MVP: full New API (UI + backend built from this checkout)
+# behind one local Envoy entry, with a deterministic OpenAI-compatible mock
+# upstream. Not used by any default deployment. Start it with ./mvp.sh, which
+# generates the git-ignored env file these ${...} values come from.
+services:
+  new-api:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: newapi-local-mvp/new-api:local
+    environment:
+      - SQL_DSN=postgresql://newapi:${POSTGRES_PASSWORD:?run ./mvp.sh}@postgres:5432/newapi
+      - REDIS_CONN_STRING=redis://redis:6379
+      - SESSION_SECRET=${SESSION_SECRET:?run ./mvp.sh}
+      - CRYPTO_SECRET=${CRYPTO_SECRET:?run ./mvp.sh}
+      - ERROR_LOG_ENABLED=true
+      - NODE_NAME=local-mvp
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status | grep -q success"]
+      interval: 2s
+      timeout: 3s
+      retries: 90
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: newapi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./mvp.sh}
+      POSTGRES_DB: newapi
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./seed.sql:/seed/seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U newapi -d newapi"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  mock-upstream:
+    image: python:3.12-alpine
+    command: ["python", "-u", "/app/mock_upstream.py"]
+    volumes:
+      - ../sse-envoy/mock_upstream.py:/app/mock_upstream.py:ro
+    restart: unless-stopped
+
+  # Optional failover demo (mvp.sh failover): two named mocks whose faults can
+  # be switched with mvp.sh fault. Only started with the "failover" profile.
+  mock-primary:
+    image: python:3.12-alpine
+    command: ["python", "-u", "/app/mock_upstream.py"]
+    environment:
+      - MOCK_NAME=mock-primary
+    volumes:
+      - ../sse-envoy/mock_upstream.py:/app/mock_upstream.py:ro
+    profiles: ["failover"]
+    restart: unless-stopped
+
+  mock-backup:
+    image: python:3.12-alpine
+    command: ["python", "-u", "/app/mock_upstream.py"]
+    environment:
+      - MOCK_NAME=mock-backup
+    volumes:
+      - ../sse-envoy/mock_upstream.py:/app/mock_upstream.py:ro
+    profiles: ["failover"]
+    restart: unless-stopped
+
+  envoy:
+    image: envoyproxy/envoy:v1.32.3
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "warn"]
+    volumes:
+      - ../sse-envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    ports:
+      # The only published port, loopback only. Console and API share it.
+      - "127.0.0.1:${MVP_PORT:-18080}:10000"
+    depends_on:
+      - new-api
+    restart: unless-stopped
+
+volumes:
+  pg_data:

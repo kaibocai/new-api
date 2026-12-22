@@ -1,0 +1,8 @@
+.env.*
+lifecycle-result.json
+failover-result.json
+concurrency-result.json
+.branding-backup.*
+__pycache__/
+# Local verification screenshots are not published
+screenshots/

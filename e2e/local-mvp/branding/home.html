@@ -1,0 +1,184 @@
+<style>
+  .cc { --cc-violet: #6d5efc; --cc-teal: #14b8a6; --cc-ink: var(--foreground, #111); --cc-soft: var(--muted-foreground, #555);
+        --cc-line: var(--border, #ddd); --cc-card: var(--card, #fff); --cc-code: #0f1226;
+        color: var(--cc-ink); font-family: inherit; line-height: 1.65; }
+  .cc a { color: inherit; }
+  .cc-wrap { max-width: 1040px; margin: 0 auto; padding: 0 20px; }
+  .cc-hero { position: relative; overflow: hidden; padding: 112px 0 60px; border-bottom: 1px solid var(--cc-line);
+             background:
+               radial-gradient(1.5px 1.5px at 12% 22%, rgba(109,94,252,.55), transparent 60%),
+               radial-gradient(1.5px 1.5px at 82% 18%, rgba(20,184,166,.55), transparent 60%),
+               radial-gradient(1px 1px at 68% 72%, rgba(109,94,252,.5), transparent 60%),
+               radial-gradient(1px 1px at 28% 80%, rgba(20,184,166,.45), transparent 60%),
+               radial-gradient(600px 260px at 85% -10%, rgba(109,94,252,.14), transparent 70%),
+               radial-gradient(520px 240px at 0% 110%, rgba(20,184,166,.12), transparent 70%); }
+  .cc-orbit { position: absolute; right: -120px; top: -90px; width: 420px; height: 420px; border-radius: 50%;
+              border: 1px dashed rgba(109,94,252,.28); transform: rotate(-28deg) scaleY(.45); pointer-events: none; }
+  .cc-badge { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--cc-soft);
+              border: 1px solid var(--cc-line); border-radius: 999px; padding: 4px 12px; background: var(--cc-card); }
+  .cc-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--cc-teal); }
+  .cc-mark { display: flex; align-items: center; gap: 14px; margin: 26px 0 18px; }
+  .cc-mark svg { width: 52px; height: 52px; flex: none; }
+  .cc-word { font-size: clamp(38px, 7vw, 60px); font-weight: 750; letter-spacing: -0.045em; line-height: 1; }
+  .cc-word b { font-weight: inherit; background: linear-gradient(100deg, var(--cc-violet), var(--cc-teal));
+               -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .cc h1 { font-size: clamp(22px, 3.4vw, 32px); line-height: 1.3; margin: 0 0 12px; font-weight: 650; letter-spacing: -0.01em; }
+  .cc-lead { max-width: 640px; color: var(--cc-soft); font-size: 16px; margin: 0 0 28px; }
+  .cc-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+  .cc-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 42px; padding: 0 20px;
+            border-radius: 10px; font-size: 15px; font-weight: 600; text-decoration: none; border: 1px solid var(--cc-line);
+            background: var(--cc-card); }
+  .cc-btn:hover { border-color: var(--cc-violet); }
+  .cc-btn.primary { color: #fff; border-color: transparent; background: linear-gradient(100deg, var(--cc-violet), #4f46e5); }
+  .cc-section { padding: 52px 0 8px; }
+  .cc h2 { font-size: 22px; margin: 0 0 6px; font-weight: 650; }
+  .cc-sub { color: var(--cc-soft); margin: 0 0 22px; font-size: 15px; }
+  .cc-grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  .cc-card { border: 1px solid var(--cc-line); border-radius: 14px; padding: 20px; background: var(--cc-card); }
+  .cc-step { font-size: 12px; font-weight: 700; letter-spacing: .08em; color: var(--cc-violet); }
+  .cc-card h3 { font-size: 17px; margin: 6px 0 6px; font-weight: 650; }
+  .cc-card p { margin: 0 0 10px; color: var(--cc-soft); font-size: 14.5px; }
+  .cc-link { font-size: 14.5px; font-weight: 600; color: var(--cc-violet) !important; text-decoration: none; }
+  .cc-link:hover { text-decoration: underline; }
+  .cc-tag { display: inline-block; font-size: 12px; border-radius: 6px; padding: 1px 8px; margin-right: 6px;
+            border: 1px solid var(--cc-line); color: var(--cc-soft); }
+  .cc-tag.real { color: var(--cc-teal); border-color: rgba(20,184,166,.45); }
+  .cc pre { margin: 0; padding: 18px 20px; border-radius: 12px; background: var(--cc-code); color: #e6e8ff; overflow-x: auto;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13.5px; line-height: 1.6;
+            user-select: all; -webkit-user-select: all; border: 1px solid rgba(109,94,252,.35); }
+  .cc pre .c { color: #8b91b8; }
+  .cc pre .s { color: #7ee0d3; }
+  .cc pre .k { color: #b7a8ff; }
+  .cc-codehead { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap;
+                 margin: 18px 0 8px; font-size: 13.5px; color: var(--cc-soft); }
+  .cc ul { margin: 0; padding-left: 20px; color: var(--cc-soft); font-size: 15px; }
+  .cc li { margin: 6px 0; }
+  .cc li strong { color: var(--cc-ink); font-weight: 600; }
+  .cc code.i { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; padding: 1px 6px; border-radius: 5px;
+               border: 1px solid var(--cc-line); }
+  .cc-foot { margin-top: 56px; padding: 22px 0 40px; border-top: 1px solid var(--cc-line); font-size: 13px; color: var(--cc-soft); }
+  .cc-foot a { text-decoration: underline; }
+  .dark .cc { --cc-code: #0b0d1d; }
+  .dark .cc-btn.primary { background: linear-gradient(100deg, #7c6cff, #4f46e5); }
+  @media (max-width: 640px) {
+    .cc-hero { padding: 96px 0 44px; }
+    .cc-orbit { display: none; }
+    .cc-mark svg { width: 42px; height: 42px; }
+    .cc-actions .cc-btn { flex: 1 1 100%; }
+    .cc pre { font-size: 12.5px; padding: 14px; }
+  }
+</style>
+<div class="cc">
+  <section class="cc-hero">
+    <div class="cc-orbit"></div>
+    <div class="cc-wrap">
+      <span class="cc-badge"><span class="cc-dot"></span>本地演示站 · 仅本机访问</span>
+      <div class="cc-mark">
+        <svg viewBox="0 0 64 64" aria-hidden="true">
+          <defs>
+            <linearGradient id="cc-sky" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b1f4b"/><stop offset="1" stop-color="#0b0e24"/></linearGradient>
+            <linearGradient id="cc-core" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c6cff"/><stop offset="1" stop-color="#22c7b8"/></linearGradient>
+          </defs>
+          <circle cx="32" cy="32" r="32" fill="url(#cc-sky)"/>
+          <circle cx="32" cy="32" r="31" fill="none" stroke="#fff" stroke-opacity=".22" stroke-width="1.5"/>
+          <circle cx="32" cy="32" r="11" fill="url(#cc-core)"/>
+          <ellipse cx="32" cy="32" rx="23" ry="9" fill="none" stroke="#fff" stroke-opacity=".85" stroke-width="2.4" transform="rotate(-28 32 32)"/>
+          <circle cx="51.5" cy="21.5" r="3.2" fill="#fff"/>
+          <circle cx="16" cy="15" r="1.2" fill="#fff" fill-opacity=".7"/>
+        </svg>
+        <span class="cc-word">cosmoc<b>ai</b></span>
+      </div>
+      <h1>一个 base_url，接入 OpenAI 兼容的模型调用</h1>
+      <p class="cc-lead">cosmocai 是面向中文开发者的 OpenAI 兼容 API 网关（本机演示）。继续使用官方 OpenAI SDK，只需换成本站的 <code class="i">base_url</code> 和你自己的 API Key，就能以流式方式调用本机模型。</p>
+      <div class="cc-actions">
+        <a class="cc-btn primary" href="/sign-up">注册账号</a>
+        <a class="cc-btn" href="/sign-in">登录</a>
+        <a class="cc-btn" href="/pricing">模型与价格</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="cc-section">
+    <div class="cc-wrap">
+      <h2>三步开始</h2>
+      <p class="cc-sub">从注册到第一次流式输出。</p>
+      <div class="cc-grid">
+        <div class="cc-card">
+          <div class="cc-step">STEP 1</div>
+          <h3>注册并登录</h3>
+          <p>用户名和密码由你自己设置。新账号的余额为 0。</p>
+          <a class="cc-link" href="/sign-up">去注册 →</a>
+        </div>
+        <div class="cc-card">
+          <div class="cc-step">STEP 2</div>
+          <h3>获取演示额度</h3>
+          <p>向本机管理员索取兑换码，在「钱包」页兑换。这是本地模拟额度，不涉及真实支付。</p>
+          <a class="cc-link" href="/wallet">打开钱包 →</a>
+        </div>
+        <div class="cc-card">
+          <div class="cc-step">STEP 3</div>
+          <h3>创建 API Key</h3>
+          <p>在「令牌」页新建 Key，复制后只放在本机环境变量里，不要写进代码。</p>
+          <a class="cc-link" href="/keys">创建 Key →</a>
+        </div>
+      </div>
+
+      <div class="cc-codehead"><span>Python · 官方 <code class="i">openai</code> SDK · 流式输出</span><span>点选代码块即可全选复制</span></div>
+<pre><span class="c"># pip install openai
+# export COSMOCAI_API_KEY='sk-...'   只在本机终端设置</span>
+<span class="k">import</span> os
+<span class="k">from</span> openai <span class="k">import</span> OpenAI
+
+client = OpenAI(
+    base_url=<span class="s">"http://127.0.0.1:18080/v1"</span>,
+    api_key=os.environ[<span class="s">"COSMOCAI_API_KEY"</span>],
+)
+
+stream = client.chat.completions.create(
+    model=<span class="s">"qwen3.5:9b"</span>,
+    messages=[{<span class="s">"role"</span>: <span class="s">"user"</span>, <span class="s">"content"</span>: <span class="s">"用一句话介绍你自己"</span>}],
+    stream=<span class="k">True</span>,
+    stream_options={<span class="s">"include_usage"</span>: <span class="k">True</span>},
+)
+<span class="k">for</span> chunk <span class="k">in</span> stream:
+    <span class="k">if</span> chunk.choices <span class="k">and</span> chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end=<span class="s">""</span>, flush=<span class="k">True</span>)
+    <span class="k">if</span> chunk.usage:
+        print(<span class="s">"\nusage:"</span>, chunk.usage.prompt_tokens, chunk.usage.completion_tokens)</pre>
+    </div>
+  </section>
+
+  <section class="cc-section">
+    <div class="cc-wrap">
+      <h2>本站可用模型</h2>
+      <p class="cc-sub">单价以 <a class="cc-link" href="/pricing">模型与价格</a> 页为准。</p>
+      <div class="cc-grid">
+        <div class="cc-card">
+          <span class="cc-tag real">真实推理</span><span class="cc-tag">本机 Ollama</span>
+          <h3>qwen3.5:9b</h3>
+          <p>在这台电脑上本地运行，8K 上下文，同一时间只处理一个请求。需要本机 Ollama 正在运行。</p>
+        </div>
+        <div class="cc-card">
+          <span class="cc-tag">模拟输出</span><span class="cc-tag">非真实推理</span>
+          <h3>mock-chat</h3>
+          <p>返回固定的模拟回复，用来联调流式输出和计费，不会调用任何真实模型。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="cc-section">
+    <div class="cc-wrap">
+      <h2>额度与用量</h2>
+      <ul>
+        <li><strong>新用户余额为 0</strong>：余额不足时请求会直接被拒绝，不会转发给模型，也不扣费。</li>
+        <li><strong>演示额度是本地模拟额度</strong>：由本机管理员通过兑换码发放。本站不提供也不处理任何真实支付。</li>
+        <li><strong>查看用量和余额</strong>：在 <a class="cc-link" href="/usage-logs">使用日志</a> 中逐条查看每次调用的 token 和扣费，余额在 <a class="cc-link" href="/wallet">钱包</a> 中查看。</li>
+      </ul>
+    </div>
+  </section>
+
+  <footer class="cc-wrap cc-foot">
+    cosmocai 本地演示站，只监听 127.0.0.1，不是生产服务，也不承诺可用性。基于开源项目 <a href="https://github.com/QuantumNous/new-api" target="_blank" rel="noopener noreferrer">New API</a>（QuantumNous）构建。
+  </footer>
+</div>
