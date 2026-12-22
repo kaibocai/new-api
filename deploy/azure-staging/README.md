@@ -6,7 +6,7 @@
 - 只提供确定性的模拟模型 `mock-chat`，不接真实模型或支付，也不启用 Application Insights。
 
 > 本目录已随开发分支 `e2e/sse-envoy-baseline` 推送到公开 fork；VM 会从该分支上的固定 commit 克隆。
-> 目前完成了本地验证和只读预检，**尚未在 Azure 上部署**；部署需要你再次确认。
+> **已于 2026-12-22 部署到 eastus2**（源码 commit `9fea2c24`），VM 保持运行，初始化尚未完成，需要你自己操作（见第 6 节）。部署结果见第 10b 节。
 
 ## 1. 架构
 
@@ -91,6 +91,13 @@ cd deploy/azure-staging
 `init` 默认使用当前 git HEAD 作为部署的源码 commit，也可以用 `--ref <commit>` 指定；这个 commit 必须已经推送到 origin。`preflight` 和 `deploy` 都会检查这一点。
 
 ## 6. 信任证书并访问
+
+第一次访问的顺序：
+1. `./stage.sh cert`：保存 CA 证书并核对指纹（见下）。
+2. 按下面的方法信任证书（是否加入钥匙串由你决定）。
+3. `./stage.sh unlock-setup`：放开初始化 15 分钟，到时自动重新锁定；也可以完成后马上运行 `./stage.sh lock-setup`。
+4. 在浏览器打开 `https://<fqdn>/`，按向导创建管理员（用户名、强密码由你自己设定，不要写进文档或对话）。
+5. `./stage.sh lock-setup`，确认 `./stage.sh status` 显示已初始化、已锁定。
 
 `./stage.sh cert` 会显示两份 SHA-256 指纹：一份是从 VM 上读到的，一份是本地保存文件计算出的。两者一致后再信任。
 
@@ -187,27 +194,43 @@ security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keych
 | 检查 | 结果 |
 |---|---|
 | 订阅 | `quotaId` 为 Visual Studio 类型（`MSDN_2014-09-01`），spending limit 为 **On**，状态 Enabled |
-| 资源提供程序 | Microsoft.Compute 和 Microsoft.Network 已注册；**Microsoft.DevTestLab 未注册**（见第 4 节第 5 项） |
+| 资源提供程序 | Microsoft.Compute 和 Microsoft.Network 已注册；不需要 Microsoft.DevTestLab（已去掉自动关机），也没有注册它 |
 | vCPU 配额 | 区域总 vCPU 0/20，BS 系列 0/20；B2ms 需要 2 个 |
 | 网络配额 | 公网 IP 0/10，负载均衡 0/1000，VNet 0/1000 |
 | B2ms 可用性 | 只在 **zone 3** 有 `NotAvailableForSubscription` 限制，没有区域级限制。模板不指定可用区，所以不受影响。B2ms 支持 Gen2 和 Trusted Launch；`ubuntu-24_04-lts/server` 镜像可用 |
 | 资源组 | `rg-cosmocai-staging` 不存在 |
 | 源码 commit | 已在 origin 上；模板编译通过 |
-| ARM what-if | **9 个新增、0 个修改、0 个删除**：资源组、数据盘、VM、自动关机计划、NSG、VNet、公网 IP、负载均衡、网卡 |
+| ARM what-if | **8 个新增、0 个修改、0 个删除**：资源组、数据盘、VM、NSG、VNet、公网 IP、负载均衡、网卡（去掉自动关机之前为 9 个） |
 | 关键属性 | NSG 只对你当前出口 IP 的 /32 开放 443；公网 IP 为 Standard 静态；负载均衡 443 空闲超时 30 分钟，出站端口 1024；子网 `defaultOutboundAccess=false` |
 | 价格 | SKU 与第 2 节一致，没有偏差 |
 
-真实部署时仍可能失败的地方：容量临时不足、资源提供程序注册、cloud-init 执行。
+## 10b. 实际部署（2026-12-22，eastus2）
 
-## 11. 尚未验证（需要真实部署）
+部署前再次确认：spending limit 为 On；NSG 的来源与当前出口 IPv4 /32 一致；what-if 为 8 个新增、0 个修改、0 个删除。实际 IP、FQDN、订阅等只保存在本机 `.local/`，不入库。
 
-- Azure 侧：实际部署（容量）、负载均衡和 NSG 的放行与拦截效果、出站规则下的软件包和镜像下载、在 B2ms 上构建镜像的耗时。
-- VM 上的 Linux 部分：
-  - 数据盘识别与格式化；
-  - 以 root 运行脚本（证书私钥属主为 101）；
-  - `systemd-run` 15 分钟后自动重新锁定；
-  - `release` 的 git 拉取流程（滚动替换本身已在本地验证）；
-- 经过真实公网和负载均衡的长流、30 分钟空闲超时、macOS 钥匙串信任私有 CA 后的浏览器访问。
+| 检查 | 结果 |
+|---|---|
+| ARM 部署 | 成功，耗时 1 分 9 秒。资源组内有 8 个资源：计划中的 7 个，加上 VM 自带的 64 GB OS 盘。资源组外没有其他 cosmocai 资源；没有注册 DevTestLab，也没有做订阅级的其他改动 |
+| 首次启动 | cloud-init、安装 Docker、在 B2ms 上构建镜像、播种，共约 9 分钟（03:57 部署完成，04:06:30Z bootstrap 结束）。5 个容器都在运行，new-api 和 postgres 为 healthy；数据盘已挂载（32 GB，已用 49 MB） |
+| 证书 | 通过 run-command 从 VM 读到的 CA 指纹，与本地保存文件的指纹一致。经公网 TLS 握手取得的服务器证书指纹，与 VM 上报的一致；用该 CA 校验链为 `Verify return code: 0`，TLS 1.3。只用系统公共根证书时，curl 报错退出（60）。FQDN 和 IP SAN 都能通过校验 |
+| HTTPS | `/api/status` 返回 200，`system_name=cosmocai`，`setup=false`；`/v1/models` 不带 Key 返回 401 |
+| 初始化锁 | 9 种路径写法的 POST 都被拦截：8 种直接 403；`/api%2Fsetup` 先 307 重定向，跟随后同样是 403。`GET /api/setup` 显示 `status:false` |
+| 界面 | 未初始化时，首页、`/login` 都跳转到 `/setup` 向导，标题和 Logo 均为 cosmocai |
+| 端口 | 从允许的 IP 访问：443 可达；22、80、3000、5432、6379、8443、9901 都不可达 |
+| Azure 配置 | NSG 只有 1 条入站允许规则：443，来源为 1 个 /32。负载均衡有 1 条规则（空闲超时 30 分钟）、1 条出站规则，没有入站 NAT |
+
+本次没有做（需要你完成初始化之后，或者需要别的来源 IP）：
+- 解锁并初始化；
+- 用 SDK 经公网对 mock-chat 发起流式请求和长流；
+- 从非允许 IP 验证被拦截；
+- 发布（`release`）；
+- 15 分钟自动重新锁定。
+
+## 11. 尚未验证
+
+- 从其他来源 IP 访问是否被 NSG 拦截（只能从本机的允许 IP 测试）。
+- `systemd-run` 15 分钟后自动重新锁定；`release` 的 git 拉取流程（滚动替换本身已在本地验证）；`backup` 和 `snapshot` 在云上的执行。
+- 经过真实公网和负载均衡的 SDK 流式请求、长流、30 分钟空闲超时，以及 macOS 钥匙串信任私有 CA 后的浏览器访问（都需要先完成初始化）。
 
 ## 12. 文件
 
