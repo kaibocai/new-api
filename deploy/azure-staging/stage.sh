@@ -144,11 +144,32 @@ cmd_preflight() {
   need_az
   local state
   say "subscription: $(az_ account show --query '{name:name, state:state}' -o tsv | tr '\t' ' ')"
+  local ns reg blocked=0 restrictions
   for ns in Microsoft.Compute Microsoft.Network Microsoft.DevTestLab; do
-    say "provider $ns: $(az_ provider show -n "$ns" --query registrationState -o tsv)"
+    reg="$(az_ provider show -n "$ns" --query registrationState -o tsv)"
+    say "provider $ns: $reg"
+    if [ "$reg" != Registered ]; then
+      say "  -> not registered. The deployment would register it (free; needed for: ${ns#Microsoft.})."
+      say "     Confirm first, or register it yourself: az provider register -n $ns"
+    fi
   done
-  say "VM size $VM_SIZE in $LOCATION restrictions: $(az_ vm list-skus -l "$LOCATION" --size "$VM_SIZE" --resource-type virtualMachines --query '[0].restrictions[].reasonCode' -o tsv | tr '\n' ' ')(none = available)"
-  az_ vm list-usage -l "$LOCATION" --query "[?name.value=='standardBSFamily' || name.value=='cores' || name.value=='PublicIPAddresses'].{quota:name.localizedValue, used:currentValue, limit:limit}" -o table
+  restrictions="$(az_ vm list-skus -l "$LOCATION" --size "$VM_SIZE" --resource-type virtualMachines \
+    --query "[0].restrictions[].join(' ', [type, reasonCode, join(',', restrictionInfo.zones || \`[]\`)])" -o tsv)"
+  if [ -z "$restrictions" ]; then
+    say "VM size $VM_SIZE in $LOCATION: available"
+  else
+    printf '%s\n' "$restrictions" | while read -r type reason zones; do
+      say "VM size $VM_SIZE in $LOCATION: $type restriction $reason${zones:+ (zones $zones)}"
+    done
+    if printf '%s\n' "$restrictions" | grep -q '^Location'; then
+      blocked=1; say "  -> not deployable in this region for this subscription"
+    else
+      say "  -> zone-only restriction; this template does not pin a zone, so the VM is still deployable"
+    fi
+  fi
+  az_ vm list-usage -l "$LOCATION" --query "[?name.value=='standardBSFamily' || name.value=='cores'].{quota:name.localizedValue, used:currentValue, limit:limit}" -o table
+  az_ network list-usages -l "$LOCATION" --query "[?name.value=='PublicIPAddresses' || name.value=='LoadBalancers' || name.value=='VirtualNetworks'].{quota:name.value, used:currentValue, limit:limit}" -o table
+  [ "$blocked" = 0 ] || die "preflight failed: $VM_SIZE is not available in $LOCATION"
   state="$(rg_state)"
   say "resource group $RG: $state"
   [ "$state" != foreign ] || die "a resource group with that name exists and is not ours"

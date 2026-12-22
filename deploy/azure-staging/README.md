@@ -75,6 +75,9 @@ flowchart LR
 2. 确认订阅（VSE）、区域（默认 `eastus2`）和上面的费用。
 3. VM 只从公开 fork 克隆固定 commit。本目录已经推送；以后修改了本目录，要先提交并推送，再用 `release` 更新或重新部署。
 4. 部署后，信任 CA 证书（见第 6 节），然后自己完成初始化。
+5. 订阅中 `Microsoft.DevTestLab` 资源提供程序尚未注册，而每日自动关机需要它。部署前需要二选一：
+   - 授权注册（免费，只是启用这个资源类型）：自己运行 `az provider register -n Microsoft.DevTestLab`，或允许部署时自动注册；
+   - 不用自动关机：从 `stage.bicep` 去掉 `Microsoft.DevTestLab/schedules` 资源，以后只靠 `./stage.sh stop` 停机，需要自己记得停。
 
 ## 5. 部署
 
@@ -179,9 +182,28 @@ security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keych
 
 复现方法见 `localtest.py` 文件头部（会占用本地测试栈的初始化，只对一次性栈运行）。
 
+## 10a. 部署前预检（只读，已完成）
+
+在 eastus2 对用户确认的 VSE 订阅运行了 `./stage.sh init --allow-my-ip` 和 `./stage.sh preflight`。全程只读：没有创建资源，没有注册资源提供程序，也没有修改设置。账号、订阅、IP 等标识不记录。
+
+| 检查 | 结果 |
+|---|---|
+| 订阅 | `quotaId` 为 Visual Studio 类型（`MSDN_2014-09-01`），spending limit 为 **On**，状态 Enabled |
+| 资源提供程序 | Microsoft.Compute 和 Microsoft.Network 已注册；**Microsoft.DevTestLab 未注册**（见第 4 节第 5 项） |
+| vCPU 配额 | 区域总 vCPU 0/20，BS 系列 0/20；B2ms 需要 2 个 |
+| 网络配额 | 公网 IP 0/10，负载均衡 0/1000，VNet 0/1000 |
+| B2ms 可用性 | 只在 **zone 3** 有 `NotAvailableForSubscription` 限制，没有区域级限制。模板不指定可用区，所以不受影响。B2ms 支持 Gen2 和 Trusted Launch；`ubuntu-24_04-lts/server` 镜像可用 |
+| 资源组 | `rg-cosmocai-staging` 不存在 |
+| 源码 commit | 已在 origin 上；模板编译通过 |
+| ARM what-if | **9 个新增、0 个修改、0 个删除**：资源组、数据盘、VM、自动关机计划、NSG、VNet、公网 IP、负载均衡、网卡 |
+| 关键属性 | NSG 只对你当前出口 IP 的 /32 开放 443；公网 IP 为 Standard 静态；负载均衡 443 空闲超时 30 分钟，出站端口 1024；子网 `defaultOutboundAccess=false` |
+| 价格 | SKU 与第 2 节一致，没有偏差 |
+
+真实部署时仍可能失败的地方：容量临时不足、资源提供程序注册、cloud-init 执行。
+
 ## 11. 尚未验证（需要真实部署）
 
-- Azure 侧：订阅配额、B2ms 在 eastus2 的可用性、what-if 结果、实际部署、负载均衡和 NSG 的放行与拦截效果、出站规则下的软件包和镜像下载、在 B2ms 上构建镜像的耗时。
+- Azure 侧：实际部署（容量）、负载均衡和 NSG 的放行与拦截效果、出站规则下的软件包和镜像下载、在 B2ms 上构建镜像的耗时。
 - VM 上的 Linux 部分：
   - 数据盘识别与格式化；
   - 以 root 运行脚本（证书私钥属主为 101）；
