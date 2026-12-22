@@ -12,6 +12,10 @@
 #   cosmocai backup                pg_dump to $CC_DATA/backups (keeps the newest 7)
 #   cosmocai restore-db <file> --yes   replace the database from a backup (short outage)
 #   cosmocai restart-envoy         reload edge config (interrupts in-flight streams)
+#   cosmocai public-csr <host>     new key (kept on this VM) and CSR for a public certificate
+#   cosmocai public-install <pem>  install the issued full chain for <host> (hot reload)
+#   cosmocai public-rollback       serve the private certificate for <host> again (hot reload)
+#   cosmocai site-address <url>    switch ServerAddress and the home page base URL
 #   cosmocai logs [service] [lines]
 #
 # Settings come from /etc/cosmocai/stage.env (written by cloud-init) and the
@@ -27,6 +31,10 @@ CC_PROJECT="${CC_PROJECT:-cosmocai}"
 ADMIN_PORT="${CC_ENVOY_ADMIN_PORT:-9901}"
 SECRETS="$CC_DATA/secrets.env"
 TLS="$CC_DATA/tls"
+PUB="$TLS/public"
+PENDING="$CC_DATA/tls-pending"
+# Public host name and site URL, written by public-install / site-address.
+[ -r "$CC_DATA/site.env" ] && . "$CC_DATA/site.env"
 export CC_DATA
 
 say() { printf '%s\n' "$*"; }
@@ -95,6 +103,44 @@ EOF
   say "issued TLS certificate for $CC_FQDN${CC_PUBLIC_IP:+ / $CC_PUBLIC_IP} (CA key destroyed)"
 }
 
+valid_host() { printf '%s' "$1" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'; }
+
+site_set() {
+  local f="$CC_DATA/site.env" tmp
+  tmp="$(mktemp "$CC_DATA/.site.XXXXXX")"
+  { [ -r "$f" ] && grep -v "^$1=" "$f" || true; echo "$1=$2"; } > "$tmp"
+  chmod 644 "$tmp"; mv "$tmp" "$f"
+}
+
+# Envoy watches $PUB and reloads the secret when sds.yaml is moved into place,
+# so certificate changes take effect without a restart.
+write_sds() {
+  local tmp; tmp="$(mktemp "$PUB/.sds.XXXXXX")"
+  cat > "$tmp" <<EOF
+resources:
+  - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+    name: public_cert
+    tls_certificate:
+      certificate_chain: { filename: $1 }
+      private_key: { filename: $2 }
+EOF
+  chmod 644 "$tmp"; mv "$tmp" "$PUB/sds.yaml"
+}
+
+# Renders envoy.yaml into $CC_DATA; prints "changed" when it differs from the
+# file Envoy is running with. Until a public certificate is installed, the SNI
+# chain serves the private certificate under a name that never matches.
+render_edge() {
+  mkdir -p "$PUB"; chmod 755 "$PUB"
+  [ -s "$PUB/sds.yaml" ] || write_sds /etc/envoy/tls/server-chain.pem /etc/envoy/tls/server.key
+  local tmp; tmp="$(mktemp "$CC_DATA/.envoy.XXXXXX")"
+  sed "s/__CC_PUBLIC_HOST__/${CC_PUBLIC_HOST:-public-host.invalid}/g" "$APP/envoy.yaml" > "$tmp"
+  chmod 644 "$tmp"
+  if cmp -s "$tmp" "$CC_DATA/envoy.yaml"; then rm -f "$tmp"; return 0; fi
+  mv "$tmp" "$CC_DATA/envoy.yaml"
+  echo changed
+}
+
 health_of() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null || echo gone; }
 
 wait_healthy() {
@@ -105,6 +151,14 @@ wait_healthy() {
   done
   die "container ${id:0:12} did not become healthy"
 }
+
+default_site_url() {
+  local base="https://${CC_FQDN:-localhost}"
+  [ -n "${CC_PUBLIC_PORT:-}" ] && [ "$CC_PUBLIC_PORT" != 443 ] && base="$base:$CC_PUBLIC_PORT"
+  printf '%s' "$base"
+}
+site_url() { printf '%s' "${CC_SITE_URL:-$(default_site_url)}"; }
+render_home() { sed "s#__CC_BASE_URL__#$1#g" "$APP/home.html"; }
 
 psql_app() { compose exec -T postgres psql -U newapi -d newapi -v ON_ERROR_STOP=1 "$@"; }
 
@@ -117,17 +171,20 @@ seed() {
   local fresh
   fresh="$(psql_app -At -c "SELECT NOT EXISTS (SELECT 1 FROM channels)")"
   psql_app -q -f - < "$SRC/e2e/local-mvp/seed.sql"
-  local base="https://${CC_FQDN:-localhost}"
-  [ -n "${CC_PUBLIC_PORT:-}" ] && [ "$CC_PUBLIC_PORT" != 443 ] && base="$base:$CC_PUBLIC_PORT"
-  local home logo
-  home="$(sed "s#__CC_BASE_URL__#$base#g" "$APP/home.html")"
+  local base home logo
+  base="$(site_url)"
+  home="$(render_home "$base")"
   logo="data:image/svg+xml;base64,$(base64 < "$SRC/e2e/local-mvp/branding/logo.svg" | tr -d '\n')"
   # Branding is only inserted when absent, so changes made later in the
-  # console are kept.
-  psql_app -q -v home="$home" -v logo="$logo" -f - <<'SQL'
+  # console are kept. ServerAddress (the public origin used in links, OAuth
+  # callbacks and passkeys) also replaces the built-in localhost default.
+  psql_app -q -v home="$home" -v logo="$logo" -v base="$base" -f - <<'SQL'
 INSERT INTO options (key, value) VALUES ('SystemName', 'cosmocai') ON CONFLICT (key) DO NOTHING;
 INSERT INTO options (key, value) VALUES ('Logo', :'logo') ON CONFLICT (key) DO NOTHING;
 INSERT INTO options (key, value) VALUES ('HomePageContent', :'home') ON CONFLICT (key) DO NOTHING;
+INSERT INTO options (key, value) VALUES ('ServerAddress', :'base')
+  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+  WHERE options.value IN ('', 'http://localhost:3000');
 SQL
   if [ "$fresh" = t ]; then
     # First boot only (no channel existed): load the demo data now instead of
@@ -143,6 +200,7 @@ SQL
 cmd_up() {
   ensure_secrets
   ensure_tls
+  render_edge >/dev/null
   mkdir -p "$CC_DATA/postgres" "$CC_DATA/backups"
   compose build new-api
   compose up -d
@@ -181,7 +239,8 @@ cmd_release() {
   [ -n "$ref" ] || die "usage: cosmocai release <git-ref>"
   before="$(git -C "$SRC" rev-parse HEAD)"
   git -C "$SRC" fetch --quiet origin "$ref"
-  git -C "$SRC" checkout --quiet --detach FETCH_HEAD
+  # --force: the pushed commit replaces any files copied onto the VM by hand.
+  git -C "$SRC" checkout --quiet --force --detach FETCH_HEAD
   say "source: ${before:0:12} -> $(git -C "$SRC" rev-parse --short=12 HEAD)"
   cmd_roll
   seed
@@ -227,6 +286,10 @@ cmd_status() {
   say "source:  $(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
   say "setup:   $(compose exec -T postgres psql -U newapi -d newapi -At -c "SELECT CASE WHEN EXISTS (SELECT 1 FROM users WHERE role >= 100) THEN 'initialized' ELSE 'NOT initialized' END" 2>/dev/null || echo unknown), endpoint $(setup_lock_state)"
   [ -s "$TLS/server.crt" ] && say "cert:    $(openssl x509 -in "$TLS/server.crt" -noout -enddate)"
+  local active
+  active="$(sed -n 's#.*certificate_chain: { filename: /etc/envoy/tls/public/\([^/]*\)/fullchain.pem }#\1#p' "$PUB/sds.yaml" 2>/dev/null)"
+  [ -n "$active" ] && say "public:  ${CC_PUBLIC_HOST:-?} $(openssl x509 -in "$PUB/$active/fullchain.pem" -noout -enddate)"
+  say "site:    $(site_url)"
   if command -v df >/dev/null; then say "data:    $(df -h "$CC_DATA" | awk 'NR==2 {print $3" used of "$2}')"; fi
 }
 
@@ -248,6 +311,77 @@ cmd_restore_db() {
   say "restored $file"
 }
 
+cmd_public_csr() {
+  local host="${1:-}"
+  valid_host "$host" || die "usage: cosmocai public-csr <host name>"
+  [ "$host" != "${CC_FQDN:-}" ] || die "$host already has the private certificate"
+  umask 077; mkdir -p "$PENDING"; chmod 700 "$PENDING"
+  # Reuse a pending key for the same host so a retried issuance keeps its CSR.
+  if [ ! -s "$PENDING/key.pem" ] || [ "$(cat "$PENDING/host" 2>/dev/null)" != "$host" ]; then
+    openssl ecparam -name prime256v1 -genkey -noout -out "$PENDING/key.pem"
+    printf '%s\n' "$host" > "$PENDING/host"
+  fi
+  openssl req -new -key "$PENDING/key.pem" -subj "/CN=$host" -addext "subjectAltName=DNS:$host" -out "$PENDING/req.csr"
+  cat "$PENDING/req.csr"
+}
+
+cmd_public_install() {
+  local in="${1:-}" host ver changed bundle="${CC_TRUST_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
+  [ -s "$in" ] || die "usage: cosmocai public-install <full chain PEM>"
+  [ -s "$PENDING/key.pem" ] || die "no pending key; run public-csr first"
+  host="$(cat "$PENDING/host")"
+  [ "$(openssl x509 -in "$in" -noout -pubkey)" = "$(openssl pkey -in "$PENDING/key.pem" -pubout)" ] \
+    || die "certificate does not belong to the pending key"
+  openssl x509 -in "$in" -noout -checkhost "$host" | grep -q 'does match' || die "certificate is not for $host"
+  openssl x509 -in "$in" -noout -checkend 86400 >/dev/null || die "certificate expires within a day"
+  openssl verify -CAfile "$bundle" -untrusted "$in" -purpose sslserver "$in" >/dev/null \
+    || die "certificate chain is not trusted by $bundle"
+  ver="$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -p "$PUB/$ver"; chmod 755 "$PUB/$ver"
+  install -m 644 "$in" "$PUB/$ver/fullchain.pem"
+  install -m 400 "$PENDING/key.pem" "$PUB/$ver/key.pem"
+  if [ "$(uname -s)" = Linux ]; then chown 101:101 "$PUB/$ver/key.pem"; fi
+  site_set CC_PUBLIC_HOST "$host"; CC_PUBLIC_HOST="$host"
+  write_sds "/etc/envoy/tls/public/$ver/fullchain.pem" "/etc/envoy/tls/public/$ver/key.pem"
+  changed="$(render_edge)"
+  rm -rf "$PENDING"
+  # Keep the active and the previous certificate.
+  ls -1d "$PUB"/2*/ 2>/dev/null | sort -r | tail -n +3 | xargs -r rm -rf
+  if [ "$changed" = changed ]; then
+    compose up -d --no-deps --force-recreate envoy >/dev/null
+    say "Envoy restarted once to add the SNI name $host (setup is locked again)"
+  fi
+  say "installed certificate for $host: $(openssl x509 -in "$in" -noout -enddate)"
+}
+
+cmd_site_address() {
+  local new="${1:-}" cur old_home new_home
+  printf '%s' "$new" | grep -Eq '^https://[a-z0-9.-]+(:[0-9]+)?$' || die "usage: cosmocai site-address https://<host>[:port]"
+  if [ "$new" != "$(default_site_url)" ]; then
+    [ -n "${CC_PUBLIC_HOST:-}" ] && [ "$new" = "https://$CC_PUBLIC_HOST" ] \
+      || die "$new is neither the Azure name nor the installed public host"
+    grep -q "/public/2" "$PUB/sds.yaml" || die "no public certificate is installed for $new"
+  fi
+  cur="$(psql_app -At -c "SELECT value FROM options WHERE key = 'ServerAddress'")"
+  case "$cur" in
+    ''|http://localhost:3000|"$(default_site_url)"|"https://${CC_PUBLIC_HOST:-none}") ;;
+    *) die "ServerAddress was changed in the console; leaving it alone" ;;
+  esac
+  old_home="$(render_home "$(site_url)")"
+  new_home="$(render_home "$new")"
+  psql_app -q -v new="$new" -v cur="$cur" -v old_home="$old_home" -v new_home="$new_home" -f - <<'SQL'
+INSERT INTO options (key, value) VALUES ('ServerAddress', :'new')
+  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value WHERE options.value = :'cur';
+UPDATE options SET value = :'new_home' WHERE key = 'HomePageContent' AND value = :'old_home';
+SQL
+  site_set CC_SITE_URL "$new"
+  if [ "$(printf '%s\n' "SELECT count(*) FROM options WHERE key = 'HomePageContent' AND value = :'h';" | psql_app -At -v h="$new_home" -f -)" = 1 ]; then
+    say "ServerAddress and the home page examples now use $new (live within 60 s)"
+  else
+    say "ServerAddress now uses $new (live within 60 s); the home page was customised, so it was left unchanged"
+  fi
+}
+
 case "${1:-status}" in
   up) cmd_up ;;
   status) cmd_status ;;
@@ -258,8 +392,13 @@ case "${1:-status}" in
   cert) cmd_cert ;;
   backup) cmd_backup ;;
   restore-db) shift; cmd_restore_db "$@" ;;
-  restart-envoy) compose up -d --force-recreate envoy; say "envoy restarted (setup is locked again)" ;;
+  restart-envoy) render_edge >/dev/null; compose up -d --force-recreate envoy; say "envoy restarted (setup is locked again)" ;;
+  public-csr) shift; cmd_public_csr "$@" ;;
+  public-install) shift; cmd_public_install "$@" ;;
+  public-rollback) write_sds /etc/envoy/tls/server-chain.pem /etc/envoy/tls/server.key
+    say "${CC_PUBLIC_HOST:-the public host} gets the private certificate again (reloaded without restart)" ;;
+  site-address) shift; cmd_site_address "$@" ;;
   logs) compose logs --tail "${3:-100}" ${2:+"$2"} ;;
   seed) seed ;;
-  *) sed -n '2,20p' "$0"; exit 2 ;;
+  *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

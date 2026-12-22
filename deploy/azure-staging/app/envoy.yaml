@@ -3,12 +3,26 @@
 # The first-time setup endpoint is locked until the operator unlocks it with
 # `cosmocai unlock-setup` (Envoy runtime key cosmocai.setup_locked; any Envoy
 # restart locks it again).
+#
+# Two certificates share one listener, chosen by SNI:
+# - default chain: the private test CA certificate for the Azure FQDN and IP;
+# - public chain: the certificate for __CC_PUBLIC_HOST__ (a publicly trusted
+#   one once installed with `cosmocai public-install`). It is read through a
+#   file-based SDS secret, so renewals reload without restarting Envoy.
+# `cosmocai` renders this template to $CC_DATA/envoy.yaml.
+# File-based SDS (the public certificate) requires a node identity.
+node: { id: cosmocai-edge, cluster: cosmocai }
 static_resources:
   listeners:
     - name: https
       address:
         socket_address: { address: 0.0.0.0, port_value: 8443 }
       per_connection_buffer_limit_bytes: 1048576
+      # Reads SNI so the matching certificate chain is selected.
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
       filter_chains:
         - transport_socket:
             name: envoy.transport_sockets.tls
@@ -21,7 +35,7 @@ static_resources:
                 tls_certificates:
                   - certificate_chain: { filename: /etc/envoy/tls/server-chain.pem }
                     private_key: { filename: /etc/envoy/tls/server.key }
-          filters:
+          filters: &app
             - name: envoy.filters.network.http_connection_manager
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
@@ -85,6 +99,24 @@ static_resources:
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+        - filter_chain_match:
+            server_names: ["__CC_PUBLIC_HOST__"]
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                alpn_protocols: ["h2", "http/1.1"]
+                tls_params:
+                  tls_minimum_protocol_version: TLSv1_2
+                tls_certificate_sds_secret_configs:
+                  - name: public_cert
+                    sds_config:
+                      resource_api_version: V3
+                      path_config_source:
+                        path: /etc/envoy/tls/public/sds.yaml
+                        watched_directory: { path: /etc/envoy/tls/public }
+          filters: *app
   clusters:
     - name: newapi
       type: STRICT_DNS

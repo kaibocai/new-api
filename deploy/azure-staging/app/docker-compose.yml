@@ -74,7 +74,8 @@ services:
     image: envoyproxy/envoy:v1.32.3
     command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "warn"]
     volumes:
-      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+      # Rendered from ./envoy.yaml by `cosmocai` (public host name filled in).
+      - ${CC_DATA}/envoy.yaml:/etc/envoy/envoy.yaml:ro
       - ${CC_DATA}/tls:/etc/envoy/tls:ro
     ports:
       - "${CC_HTTPS_BIND:-0.0.0.0:443}:8443"

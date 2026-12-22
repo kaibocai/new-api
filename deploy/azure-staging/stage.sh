@@ -18,6 +18,15 @@
 #   ./stage.sh allow-my-ip        replace the allowed source with your current IPv4/32 (redeploys the NSG rule)
 #   ./stage.sh destroy --confirm <resource-group>   delete the whole environment
 #
+# Publicly trusted certificate for your own domain (Let's Encrypt, manual DNS-01;
+# the private key is created on the VM and never leaves it):
+#   ./stage.sh public-csr <host>      new key on the VM, CSR saved to .local/acme/
+#   ./stage.sh public-issue <host>    run certbot in your terminal; it waits for the TXT record
+#   ./stage.sh public-install <host>  check the issued chain locally, install it (no Envoy restart
+#                                     except the first time a host is added)
+#   ./stage.sh public-switch <host>   point ServerAddress and home page examples at https://<host>
+#   ./stage.sh public-rollback        back to the Azure name and the private certificate
+#
 # Settings live in .local/stage.env next to this script (git-ignored, mode 600).
 set -euo pipefail
 
@@ -220,6 +229,73 @@ cmd_destroy() {
   say "deleted $RG (VM, disks, snapshots, IP, load balancer). Nothing else was touched."
 }
 
+ACME="$LOCAL/acme"
+
+valid_host() { printf '%s' "$1" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$' || die "not a host name: $1"; }
+
+azure_fqdn() { az_ network public-ip show -g "$RG" -n cosmocai-stg-pip --query dnsSettings.fqdn -o tsv; }
+
+cmd_public_csr() {
+  local host="${1:-}"; valid_host "$host"
+  load_conf; need_az; guard_ours
+  mkdir -p "$ACME"; chmod 700 "$ACME"
+  vmrun "cosmocai public-csr $host" | sed -n '/BEGIN CERTIFICATE REQUEST/,/END CERTIFICATE REQUEST/p' > "$ACME/$host.csr"
+  openssl req -in "$ACME/$host.csr" -noout -verify >/dev/null 2>&1 || die "could not read the CSR from the VM"
+  say "saved $ACME/$host.csr (the private key stays on the VM)"
+  say "next: ./stage.sh public-issue $host"
+}
+
+cmd_public_issue() {
+  local host="${1:-}" ts; valid_host "$host"
+  command -v certbot >/dev/null || die "certbot not found (brew install certbot)"
+  [ -s "$ACME/$host.csr" ] || die "run ./stage.sh public-csr $host first"
+  [ -t 0 ] || die "run this in your own terminal: certbot may ask you to accept the CA's terms"
+  mkdir -p "$ACME/config" "$ACME/work" "$ACME/logs"; chmod 700 "$ACME" "$ACME"/*
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  say "certbot will print the TXT record to add (also in $ACME/txt-pending.txt) and wait until"
+  say "every authoritative name server returns it. Terms are only accepted if you agree when asked."
+  CC_ACME_DIR="$ACME" certbot certonly --server https://acme-v02.api.letsencrypt.org/directory \
+    --manual --preferred-challenges dns \
+    --manual-auth-hook "$HERE/acme-dns-wait.sh" --manual-cleanup-hook "$HERE/acme-dns-wait.sh cleanup" \
+    --csr "$ACME/$host.csr" --cert-path "$ACME/$host-$ts-cert.pem" \
+    --fullchain-path "$ACME/$host-$ts-fullchain.pem" --chain-path "$ACME/$host-$ts-chain.pem" \
+    --config-dir "$ACME/config" --work-dir "$ACME/work" --logs-dir "$ACME/logs"
+  say "next: ./stage.sh public-install $host (the TXT record can now be deleted)"
+}
+
+cmd_public_install() {
+  local host="${1:-}" chain; valid_host "$host"
+  load_conf; need_az; guard_ours
+  chain="$(ls -1t "$ACME/$host"-*-fullchain.pem 2>/dev/null | head -1)"
+  [ -s "$chain" ] || die "no issued certificate for $host in $ACME"
+  [ "$(openssl x509 -in "$chain" -noout -pubkey)" = "$(openssl req -in "$ACME/$host.csr" -noout -pubkey)" ] \
+    || die "$chain does not match the CSR from the VM"
+  openssl verify -CAfile /etc/ssl/cert.pem -untrusted "$chain" -purpose sslserver "$chain" >/dev/null \
+    || die "$chain is not trusted by the system root store"
+  say "installing $(basename "$chain"): $(openssl x509 -in "$chain" -noout -enddate)"
+  vmrun "set -e; f=\$(mktemp); echo '$(base64 < "$chain" | tr -d '\n')' | base64 -d > \"\$f\"; cosmocai public-install \"\$f\"; rm -f \"\$f\""
+  local ip; ip="$(az_ network public-ip show -g "$RG" -n cosmocai-stg-pip --query ipAddress -o tsv)"
+  sleep 3
+  curl -fsS -o /dev/null --resolve "$host:443:$ip" "https://$host/api/status" \
+    && say "verified: https://$host/ serves a publicly trusted certificate" \
+    || die "https://$host/ does not verify yet; roll back with ./stage.sh public-rollback"
+  say "next: ./stage.sh public-switch $host"
+}
+
+cmd_public_switch() {
+  local host="${1:-}" fqdn; valid_host "$host"
+  load_conf; need_az; guard_ours
+  fqdn="$(azure_fqdn)"
+  [ "$(dig +short CNAME "$host")" = "$fqdn." ] || die "$host is not a CNAME of $fqdn yet"
+  curl -fsS -o /dev/null "https://$host/api/status" || die "https://$host/ does not verify with the system root store"
+  vmrun "cosmocai site-address https://$host"
+}
+
+cmd_public_rollback() {
+  load_conf; need_az; guard_ours
+  vmrun "cosmocai site-address https://$(azure_fqdn); cosmocai public-rollback"
+}
+
 case "${1:-}" in
   init) shift; cmd_init "$@" ;;
   preflight) cmd_preflight ;;
@@ -244,5 +320,10 @@ case "${1:-}" in
   stop) load_conf; need_az; guard_ours; az_ vm deallocate -g "$RG" -n "$VM"; say "stopped and deallocated" ;;
   allow-my-ip) cmd_allow_my_ip ;;
   destroy) shift; cmd_destroy "$@" ;;
-  *) sed -n '2,22p' "$0"; exit 2 ;;
+  public-csr) cmd_public_csr "${2:-}" ;;
+  public-issue) cmd_public_issue "${2:-}" ;;
+  public-install) cmd_public_install "${2:-}" ;;
+  public-switch) cmd_public_switch "${2:-}" ;;
+  public-rollback) cmd_public_rollback ;;
+  *) sed -n '2,30p' "$0"; exit 2 ;;
 esac

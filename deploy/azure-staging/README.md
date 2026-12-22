@@ -115,6 +115,37 @@ security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keych
 - 用户创建 Key；
 - 首页示例的 `base_url` 是 `https://<fqdn>/v1`，模型是 `mock-chat`。
 
+## 6a. 自有域名与公开受信证书（Let's Encrypt）
+
+目前为自定义域名（下文写作 `<domain>`，实际值只保存在 `.local/`）使用 Let's Encrypt 证书，浏览器和 SDK 无需额外信任任何证书即可访问。原 Azure 名称和 IP 继续使用第 6 节的私有证书，作为备用入口。
+
+**工作方式**
+- **Envoy**：同一个 443 监听器按 SNI 选择证书。访问自有域名时使用公开证书；访问 Azure 名称、IP，或请求不带 SNI 时，使用私有证书。
+- **证书热更新**：公开证书通过文件方式的 SDS 加载，替换后无需重启 Envoy。只有第一次加入新域名时，Envoy 会重启一次（初始化锁随之重新生效）。
+- **私钥**：在 VM 上生成，权限为 400，属主为 Envoy 用户；从不离开 VM，也不经过本机或 run-command。
+- **在本机和 run-command 之间传输的**：只有 CSR 和签发后的证书链，都是公开数据。
+- **ACME 账号**：保存在本机 `.local/acme/`（不入库，权限 700）。注册时没有填写邮箱，所以不会收到到期提醒。
+- **DNS 验证**：使用手动 DNS-01。`acme-dns-wait.sh` 把要添加的 TXT 记录写入 `.local/acme/txt-pending.txt`，然后等待，直到该域名的所有权威 DNS 都返回完全相同的值，才让 CA 去验证；最长等 3 小时。中断后重新运行即可：Let's Encrypt 会沿用尚未完成的验证，TXT 值不变。
+- **未改动**：没有开放 80 端口，没有改 NSG、Cloudflare 或根域名记录。
+
+**DNS（在 Cloudflare 中手动添加）**
+- **`staging`**：CNAME，指向 Azure FQDN，设为 DNS only（灰云）。
+- **`_acme-challenge.staging`**：每次签发时临时添加的 TXT 记录，验证完成后可以删除。
+
+**签发或续期**（Let's Encrypt 证书有效期 90 天，建议到期前 30 天续期；每次都会生成新的私钥）：
+```bash
+cd deploy/azure-staging
+./stage.sh public-csr <domain>               # 在 VM 上生成新私钥，CSR 保存到 .local/acme/
+./stage.sh public-issue <domain>             # 在你自己的终端运行；按提示添加 TXT 记录后等待
+./stage.sh public-install <domain>           # 本机校验（公钥与 CSR 一致、系统根证书信任）后安装，并验证
+./stage.sh public-switch <domain>            # 只在首次需要：站点地址和首页示例改为该域名
+```
+第一次签发时，certbot 会询问是否同意 CA 的订阅协议，由你自己决定；脚本不会替你同意。安装后，`./stage.sh status` 会显示公开证书的到期时间。
+
+**回滚**：`./stage.sh public-rollback`。站点地址和首页示例改回 Azure 名称，自有域名改用私有证书（同样无需重启 Envoy）。之后要恢复，重新运行 `public-install` 和 `public-switch`。
+
+**`site-address` 的保护**：只有当前站点地址是脚本设置过的值（Azure 名称、已安装证书的域名、空值或 `http://localhost:3000`）时才会修改。首页内容只在与脚本生成的版本完全一致时才替换；在控制台改过的内容会保留。
+
 ## 7. 运维
 
 | 命令 | 作用 |
@@ -219,6 +250,32 @@ security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keych
 | 端口 | 从允许的 IP 访问：443 可达；22、80、3000、5432、6379、8443、9901 都不可达 |
 | Azure 配置 | NSG 只有 1 条入站允许规则：443，来源为 1 个 /32。负载均衡有 1 条规则（空闲超时 30 分钟）、1 条出站规则，没有入站 NAT |
 
+**站点地址修复（2026-12-22）**：部署后发现 `/api/status` 中的 `server_address` 仍是内置默认值 `http://localhost:3000`。原因是播种只写了品牌，没写 `ServerAddress`。站点链接、OAuth 回调和 Passkey 域名都依赖这个值。
+
+- **播种已修正**：`app/cosmocai` 的 `seed` 会写入外部 HTTPS 根地址，即 `https://<fqdn>`；本地测试时如果设置了非 443 端口，会带上端口。地址不带 `/v1` 等路径。只有这一项不存在、为空或等于 `http://localhost:3000` 时才写入，管理员后来自定义的值不会被覆盖。
+- **已部署实例**：修复前 `ServerAddress` 这一项不存在，所以没有自定义值冲突。通过 run-command 只写入了这一项，没有重启，60 秒内由配置同步生效。
+- **复核**：用测试 CA 校验时，`/api/status` 返回 200，`server_address` 为 `https://<fqdn>`；首页示例为 `https://<fqdn>/v1`。不用 CA 时 curl 仍报错退出（60）。初始化 POST 仍返回 403，容器未重启。
+
+**自有域名与 Let's Encrypt（2026-12-22）**：
+- **签发**：`<domain>` 的证书由 Let's Encrypt（YE1）签发，到期时间 2027-03-22 03:42:51 UTC。签发前确认 ACME 服务当前的协议版本就是你同意的 LE-SA v1.8。使用的是 VM 上生成的 EC P-256 私钥；证书公钥与 CSR 一致；用 macOS 系统根证书验证通过。
+- **DNS 验证**：Cloudflare 的两台权威 DNS 都返回该 TXT 值后才继续，验证一次通过。`_acme-challenge.staging` 这条 TXT 记录现在可以删除。
+- **VM 上的变更**：
+  - 安装证书时，Envoy 为加入 SNI 证书链重启了一次，初始化锁仍然有效；其他容器没有重建。
+  - 改动前的三个 app 文件已备份到 VM 的 `/data/cosmocai/rollback-<时间>/`。
+  - 新版 `cosmocai`、`envoy.yaml`、`docker-compose.yml` 目前是**未提交的本地改动**，复制到了 VM 的源码目录。
+  - 以后 `release` 时，必须指向包含这些改动的 commit。`release` 会强制检出这个 commit，覆盖手工复制的文件。如果指向不含这些改动的旧 commit，Envoy 重启后自有域名会失去证书。
+- **验证结果**：
+
+| 检查 | 结果 |
+|---|---|
+| `https://<domain>`，只用系统根证书 | macOS curl、OpenSSL、Python 严格校验均通过，TLS 1.3，HTTP/2 |
+| Playwright Chromium（不忽略证书错误） | 状态 200，安全上下文；未初始化时跳转到 `/setup`；标题为 cosmocai |
+| `/api/status` | `server_address=https://<domain>`；首页示例为 `https://<domain>/v1` |
+| Azure 名称 | 用私有 CA 访问仍为 200；只用系统根证书时仍被拒绝 |
+| 初始化 POST | 自有域名和 Azure 名称都返回 403 |
+| `/v1/models` 不带 Key | 401 |
+| HTTP 80 端口 | 连接超时（未开放） |
+
 本次没有做（需要你完成初始化之后，或者需要别的来源 IP）：
 - 解锁并初始化；
 - 用 SDK 经公网对 mock-chat 发起流式请求和长流；
@@ -240,9 +297,10 @@ security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keych
 | `stage.bicep` | NSG、VNet、公网 IP、负载均衡（含出站规则）、网卡、数据盘、VM |
 | `cloud-init.yaml` | 首次启动：安装 Docker，克隆固定 commit，运行 `bootstrap.sh`；不含密钥 |
 | `app/bootstrap.sh` | 挂载数据盘，安装 `cosmocai` 命令，启动服务 |
-| `app/cosmocai` | VM 上的运维命令：up、status、release、roll、锁定与解锁初始化、cert、backup、restore-db、logs |
-| `app/docker-compose.yml` / `app/envoy.yaml` | 应用栈与 Envoy（TLS、初始化锁、SSE 设置、安全重试、健康检查） |
+| `app/cosmocai` | VM 上的运维命令：up、status、release、roll、锁定与解锁初始化、cert、backup、restore-db、logs，以及 public-csr、public-install、public-rollback、site-address |
+| `app/docker-compose.yml` / `app/envoy.yaml` | 应用栈与 Envoy（按 SNI 选择公开或私有证书、初始化锁、SSE 设置、安全重试、健康检查）。`envoy.yaml` 是模板，由 `cosmocai` 生成 `$CC_DATA/envoy.yaml` |
 | `app/home.html` | staging 版首页（cosmocai 品牌，只有 mock-chat，说明如何信任私有 CA） |
 | `stage.sh` | 本机运维脚本（需要 Azure CLI），用法见本文 |
+| `acme-dns-wait.sh` | certbot 的手动 DNS-01 hook：写出要添加的 TXT 记录，等待所有权威 DNS 返回该值 |
 | `localtest.py` | 本地验收测试 |
-| `.local/`（不入库） | 订阅名或 ID、来源 IP、SSH 密钥、CA 证书副本 |
+| `.local/`（不入库） | 订阅名或 ID、来源 IP、SSH 密钥、CA 证书副本；`acme/` 中有 ACME 账号、CSR 和已签发的证书链（公开证书的私钥只在 VM 上） |
