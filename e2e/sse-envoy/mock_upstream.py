@@ -14,12 +14,21 @@ Failover demo (e2e/local-mvp, section 11): MOCK_NAME names this instance in
 its replies, and GET /_fault/<status> makes chat mode answer every request
 with that HTTP status before any output (GET /_fault/ok restores normal
 replies). Both are reachable only inside the compose network.
+
+Benchmark extensions (e2e/sse-bench), inactive unless asked for:
+- A chat message containing [pace:NxMS] streams N pieces numbered 0000, 0001,
+  ... one every MS milliseconds (1 <= N <= 4000, 10 <= MS <= 5000) instead of
+  the quoted reply; usage still counts one completion token per piece.
+- MOCK_TIMING=1 prints one "TIMING {json}" line per chat stream with wall-clock
+  times (received, role frame written, first and last content written) and the
+  benchmark id found in the prompt (sNNN rNN iNNN). Prompts are not logged.
 """
 
 import json
 import os
 import re
 import socket
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,6 +43,7 @@ RUNS = {}
 CHAT_REQUESTS = [0]  # chat-mode requests received; GET /_stats/chat
 MOCK_NAME = os.environ.get("MOCK_NAME", "")
 FAULT = [None]  # HTTP status chat mode answers with; set via GET /_fault/<status>
+MOCK_TIMING = os.environ.get("MOCK_TIMING") == "1"
 LOCK = threading.Lock()
 
 
@@ -84,6 +94,7 @@ class Handler(BaseHTTPRequestHandler):
         self.write_chunk(b"data: " + json.dumps(payload).encode() + b"\n\n")
 
     def do_POST(self):
+        self.received_at = time.time()
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         request = json.loads(raw or b"{}")
         text = ""
@@ -165,14 +176,20 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        excerpt = " ".join(text.split())
-        if len(excerpt) > 60:
-            excerpt = excerpt[:60] + "…"
-        reply = ("【模拟输出，非真实推理】收到你的消息：“%s”。这段回复由本地 mock-upstream 按固定规则生成，"
-                 "每次相同输入都会得到相同内容，用来演示 SSE 逐段输出、用量记录和余额扣减。") % (excerpt or "（空）")
-        if MOCK_NAME:
-            reply = "【%s · 上游模型 %s】" % (MOCK_NAME, request.get("model", "")) + reply
-        pieces = [reply[i:i + CHAT_PIECE_CHARS] for i in range(0, len(reply), CHAT_PIECE_CHARS)]
+        interval = CHAT_INTERVAL
+        pace = re.search(r"\[pace:(\d+)x(\d+)\]", text)
+        if pace and 1 <= int(pace.group(1)) <= 4000 and 10 <= int(pace.group(2)) <= 5000:
+            pieces = ["%04d" % (i % 10000) for i in range(int(pace.group(1)))]
+            reply, interval = "".join(pieces), int(pace.group(2)) / 1000
+        else:
+            excerpt = " ".join(text.split())
+            if len(excerpt) > 60:
+                excerpt = excerpt[:60] + "…"
+            reply = ("【模拟输出，非真实推理】收到你的消息：“%s”。这段回复由本地 mock-upstream 按固定规则生成，"
+                     "每次相同输入都会得到相同内容，用来演示 SSE 逐段输出、用量记录和余额扣减。") % (excerpt or "（空）")
+            if MOCK_NAME:
+                reply = "【%s · 上游模型 %s】" % (MOCK_NAME, request.get("model", "")) + reply
+            pieces = [reply[i:i + CHAT_PIECE_CHARS] for i in range(0, len(reply), CHAT_PIECE_CHARS)]
         prompt_chars = sum(len(m["content"]) for m in request.get("messages", []) if isinstance(m.get("content"), str))
         usage = {"prompt_tokens": max(1, -(-prompt_chars // 2)), "completion_tokens": len(pieces)}
         usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
@@ -193,11 +210,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
+        timing = {"recv": self.received_at}
         try:
             self.event({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
+            timing["role"] = time.time()
             for piece in pieces:
-                time.sleep(CHAT_INTERVAL)
+                time.sleep(interval)
                 self.event({**base, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]})
+                timing.setdefault("first", time.time())
+            timing["last"] = time.time()
             self.event({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
             if (request.get("stream_options") or {}).get("include_usage"):
                 self.event({**base, "choices": [], "usage": usage})
@@ -205,6 +226,13 @@ class Handler(BaseHTTPRequestHandler):
             self.write_chunk(b"")
         except OSError:
             self.close_connection = True
+            timing["error"] = time.time()
+        if MOCK_TIMING:
+            bench_id = re.search(r"s\d{3} r\d{2,} i\d{3,}", text)
+            timing.update(id=bench_id.group(0) if bench_id else None, pieces=len(pieces))
+            with LOCK:
+                sys.stdout.write("TIMING " + json.dumps(timing) + "\n")
+                sys.stdout.flush()
 
 
 if __name__ == "__main__":

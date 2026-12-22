@@ -330,6 +330,12 @@ cd deploy/azure-staging
   - `e2e/sse-envoy/mock_upstream.py` 的监听队列从 5 改为 256。mock 是从源码目录挂载进容器的，`release` 只会替换 New API，所以运行中的 mock 进程仍是旧代码。要生效，需要再重启 `mock-upstream` 容器，这会中断当时正在进行的 mock 流（只影响 mock-chat，几秒内恢复）。
   - `cosmocai` 新增 `monitor` 子命令。监控容器要另外运行 `cosmocai monitor up` 才会启动，会多用最多约 0.7 GB 内存、1.2 个 CPU；不影响现有容器。
 
+本地还有一批 TTFT 分段和长流改动（尚未推送），发布时需要注意：
+- `app/envoy.yaml` 的访问日志加了逐请求计时字段和 `X-Bench-Id`，要执行 `restart-envoy` 才生效，会中断进行中的流；
+- `app/docker-compose.yml` 给 mock 加了 `MOCK_TIMING`（默认 0）。mock 新增的 `[pace:…]` 长流模式和计时日志，要重启 mock 才生效：`cosmocai restart-mock 1` 开启计时，`cosmocai restart-mock 0` 关闭。这个开关不持久，之后执行 `cosmocai up` 时会恢复为关闭。
+
+没有这些改动时，Staging 只能用消费日志里的 `frt` 做粗略拆分，见 `e2e/sse-bench/README.md` 第 D 节。
+
 两种情况都建议先运行 `./stage.sh backup`。
 
 **已发布 45ce2213**（2026-12-22 13:3x UTC）：

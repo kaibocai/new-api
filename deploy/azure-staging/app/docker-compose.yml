@@ -65,6 +65,9 @@ services:
   mock-upstream:
     image: python:3.12-alpine
     command: ["python", "-u", "/app/mock_upstream.py"]
+    environment:
+      # 1 = one timing line per stream in the container log (e2e/sse-bench).
+      MOCK_TIMING: ${CC_MOCK_TIMING:-0}
     volumes:
       - ../../../e2e/sse-envoy/mock_upstream.py:/app/mock_upstream.py:ro
     logging: *logging

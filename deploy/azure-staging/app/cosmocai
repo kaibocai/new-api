@@ -12,6 +12,7 @@
 #   cosmocai backup                pg_dump to $CC_DATA/backups (keeps the newest 7)
 #   cosmocai restore-db <file> --yes   replace the database from a backup (short outage)
 #   cosmocai restart-envoy         reload edge config (interrupts in-flight streams)
+#   cosmocai restart-mock [0|1]    recreate the mock; 1 = per-stream timing log (interrupts mock streams)
 #   cosmocai monitor up|down|status|snapshot [range]
 #                                  private Prometheus + Grafana (loopback only)
 #   cosmocai public-csr <host>     new key (kept on this VM) and CSR for a public certificate
@@ -442,6 +443,11 @@ case "${1:-status}" in
   backup) cmd_backup ;;
   restore-db) shift; cmd_restore_db "$@" ;;
   restart-envoy) render_edge >/dev/null; compose up -d --force-recreate envoy; say "envoy restarted (setup is locked again)" ;;
+  restart-mock) case "${2:-0}" in 0|1) ;; *) die "usage: cosmocai restart-mock [0|1]";; esac
+    # Not persisted: a later `cosmocai up` recreates the mock with timing off.
+    export CC_MOCK_TIMING="${2:-0}"
+    compose up -d --no-deps --force-recreate mock-upstream
+    say "mock restarted (MOCK_TIMING=$CC_MOCK_TIMING)" ;;
   public-csr) shift; cmd_public_csr "$@" ;;
   public-install) shift; cmd_public_install "$@" ;;
   public-rollback) write_sds /etc/envoy/tls/server-chain.pem /etc/envoy/tls/server.key

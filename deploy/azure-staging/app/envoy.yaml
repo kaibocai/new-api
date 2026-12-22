@@ -51,13 +51,16 @@ static_resources:
                 stream_idle_timeout: 600s
                 common_http_protocol_options:
                   idle_timeout: 3600s
+                # t0 and the microsecond offsets from it (request start; request fully
+                # received; first byte sent to / received from New API; first byte sent
+                # to the client) let e2e/sse-bench split TTFT by hop.
                 access_log:
                   - name: envoy.access_loggers.stdout
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
                       log_format:
                         text_format_source:
-                          inline_string: "[%START_TIME%] %REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH):64% %PROTOCOL% %RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_SENT%B %DURATION%ms up=%UPSTREAM_HOST%\n"
+                          inline_string: "[%START_TIME%] %REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH):64% %PROTOCOL% %RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_SENT%B %DURATION%ms up=%UPSTREAM_HOST% t0=%START_TIME(%s.%6f)% rxend=%COMMON_DURATION(DS_RX_BEG:DS_RX_END:us)% ustx=%COMMON_DURATION(DS_RX_BEG:US_TX_BEG:us)% usrx=%COMMON_DURATION(DS_RX_BEG:US_RX_BEG:us)% dstx=%COMMON_DURATION(DS_RX_BEG:DS_TX_BEG:us)% rid=%RESP(X-ONEAPI-REQUEST-ID):40% bid=%REQ(X-BENCH-ID):24%\n"
                 route_config:
                   name: cosmocai
                   virtual_hosts:
