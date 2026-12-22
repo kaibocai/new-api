@@ -1,0 +1,63 @@
+# Optional private monitoring, added on top of ../docker-compose.yml by
+# `cosmocai monitor up`. Every port is bound to the VM's loopback only; nothing
+# here is reachable from the internet. Images are pinned; Grafana makes no
+# outbound calls (update checks, news and usage reporting are off).
+services:
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=1GB
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ${CC_DATA}/prometheus:/prometheus
+    ports:
+      - "127.0.0.1:${CC_PROM_PORT:-9090}:9090"
+    mem_limit: 384m
+    cpus: 0.5
+    logging: &log
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    restart: unless-stopped
+    pid: host
+    command: ["--path.rootfs=/host", "--collector.disable-defaults", "--collector.cpu", "--collector.meminfo",
+              "--collector.loadavg", "--collector.netdev", "--collector.filesystem", "--collector.diskstats",
+              "--collector.pressure", "--collector.uname"]
+    volumes:
+      - /:/host:ro
+    mem_limit: 64m
+    cpus: 0.2
+    logging: *log
+
+  grafana:
+    image: grafana/grafana-oss:11.4.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: monitor
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /etc/grafana/admin-password
+      GF_SECURITY_COOKIE_SECURE: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/cosmocai.json
+    volumes:
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - ./monitoring/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/cosmocai.yml:ro
+      - ${CC_DATA}/grafana:/var/lib/grafana
+      - ${CC_DATA}/grafana-admin-password:/etc/grafana/admin-password:ro
+    ports:
+      - "127.0.0.1:${CC_GRAFANA_PORT:-3300}:3000"
+    mem_limit: 256m
+    cpus: 0.5
+    logging: *log

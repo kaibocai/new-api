@@ -12,6 +12,8 @@
 #   cosmocai backup                pg_dump to $CC_DATA/backups (keeps the newest 7)
 #   cosmocai restore-db <file> --yes   replace the database from a backup (short outage)
 #   cosmocai restart-envoy         reload edge config (interrupts in-flight streams)
+#   cosmocai monitor up|down|status|snapshot [range]
+#                                  private Prometheus + Grafana (loopback only)
 #   cosmocai public-csr <host>     new key (kept on this VM) and CSR for a public certificate
 #   cosmocai public-install <pem>  install the issued full chain for <host> (hot reload)
 #   cosmocai public-rollback       serve the private certificate for <host> again (hot reload)
@@ -382,6 +384,53 @@ SQL
   fi
 }
 
+compose_mon() { compose -f "$APP/monitoring/compose.monitoring.yml" "$@"; }
+
+prom_query() {
+  curl -fsS --get "http://127.0.0.1:${CC_PROM_PORT:-9090}/api/v1/query" --data-urlencode "query=$1" \
+    | grep -o '"value":\[[^]]*\]' | head -1 | sed 's/.*,"\(.*\)"\]/\1/'
+}
+
+cmd_monitor() {
+  case "${1:-status}" in
+    up)
+      mkdir -p "$CC_DATA/prometheus" "$CC_DATA/grafana"
+      if [ "$(uname -s)" = Linux ]; then chown 65534:65534 "$CC_DATA/prometheus"; chown 472:0 "$CC_DATA/grafana"; fi
+      if [ ! -s "$CC_DATA/grafana-admin-password" ]; then
+        (umask 077; openssl rand -base64 24 | tr -d '\n' > "$CC_DATA/grafana-admin-password")
+        say "generated the Grafana password in $CC_DATA/grafana-admin-password (never printed)"
+      fi
+      if [ "$(uname -s)" = Linux ]; then chown 472:0 "$CC_DATA/grafana-admin-password"; fi
+      chmod 400 "$CC_DATA/grafana-admin-password"
+      compose_mon up -d prometheus node-exporter grafana
+      say "monitoring up: Prometheus 127.0.0.1:${CC_PROM_PORT:-9090}, Grafana 127.0.0.1:${CC_GRAFANA_PORT:-3300} (loopback only)" ;;
+    down) compose_mon stop prometheus node-exporter grafana; compose_mon rm -f prometheus node-exporter grafana ;;
+    status) compose_mon ps prometheus node-exporter grafana ;;
+    snapshot)
+      local r="${2:-15m}" name query m='envoy_http_conn_manager_prefix="cosmocai"'
+      case "$r" in *[!0-9smhd]*|'') die "range like 15m or 1h" ;; esac
+      while IFS='|' read -r name query; do
+        printf '%-34s %s\n' "$name" "$(prom_query "$query" || echo n/a)"
+      done <<EOF
+cpu_busy_pct (avg $r)|100*(1-avg(rate(node_cpu_seconds_total{mode="idle"}[$r])))
+cpu_busy_pct (max 1m in $r)|max_over_time((100*(1-avg(rate(node_cpu_seconds_total{mode="idle"}[1m]))))[$r:15s])
+mem_used_pct (now)|100*(1-node_memory_MemAvailable_bytes/node_memory_MemTotal_bytes)
+load1 (max in $r)|max_over_time(node_load1[$r])
+net_rx_bytes_per_s (avg $r)|sum(rate(node_network_receive_bytes_total{device!~"lo|veth.*|docker.*|br-.*"}[$r]))
+net_tx_bytes_per_s (avg $r)|sum(rate(node_network_transmit_bytes_total{device!~"lo|veth.*|docker.*|br-.*"}[$r]))
+active_streams (now)|sum(envoy_http_downstream_rq_active{$m})
+active_streams (max in $r)|max_over_time(sum(envoy_http_downstream_rq_active{$m})[$r:5s])
+requests (in $r)|sum(increase(envoy_http_downstream_rq_completed{$m}[$r]))
+responses_4xx (in $r)|sum(increase(envoy_http_downstream_rq_xx{$m,envoy_response_code_class="4"}[$r]))
+responses_5xx (in $r)|sum(increase(envoy_http_downstream_rq_xx{$m,envoy_response_code_class="5"}[$r]))
+request_time_p95_ms (in $r)|histogram_quantile(0.95,sum(rate(envoy_http_downstream_rq_time_bucket{$m}[$r])) by (le))
+newapi_healthy_hosts (now)|sum(envoy_cluster_membership_healthy{envoy_cluster_name="newapi"})
+EOF
+      ;;
+    *) die "usage: cosmocai monitor up|down|status|snapshot [range]" ;;
+  esac
+}
+
 case "${1:-status}" in
   up) cmd_up ;;
   status) cmd_status ;;
@@ -400,5 +449,6 @@ case "${1:-status}" in
   site-address) shift; cmd_site_address "$@" ;;
   logs) compose logs --tail "${3:-100}" ${2:+"$2"} ;;
   seed) seed ;;
+  monitor) shift; cmd_monitor "$@" ;;
   *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

@@ -199,6 +199,29 @@ cmd_deploy() {
   say "next: ./stage.sh cert, then ./stage.sh unlock-setup and finish setup in your browser"
 }
 
+# Azure platform metrics of the VM (read-only, free): CPU incl. B-series credits,
+# memory and network, 5-minute averages. `--gate MIN_CREDITS MAX_CPU` exits
+# non-zero when the newest credits are below MIN or CPU is above MAX (for the
+# benchmark's --gate-cmd).
+cmd_azure_metrics() {
+  load_conf; need_az; guard_ours
+  local id rows
+  id="$(az_ vm show -g "$RG" -n "$VM" --query id -o tsv)"
+  rows="$(az_ monitor metrics list --resource "$id" --interval PT5M --offset 1h --aggregation Average \
+    --metric "Percentage CPU" "CPU Credits Remaining" "CPU Credits Consumed" "Available Memory Bytes" \
+             "Network In Total" "Network Out Total" \
+    --query "value[].{m:name.value, v:timeseries[0].data[?average!=null] | [-1].average, t:timeseries[0].data[?average!=null] | [-1].timeStamp}" -o tsv)"
+  if [ "${1:-}" = --gate ]; then
+    local credits cpu
+    credits="$(printf '%s\n' "$rows" | awk -F'\t' '$1=="CPU Credits Remaining"{print $2}')"
+    cpu="$(printf '%s\n' "$rows" | awk -F'\t' '$1=="Percentage CPU"{print $2}')"
+    say "gate: CPU credits remaining ${credits:-n/a} (min ${2:?}), CPU ${cpu:-n/a}% (max ${3:?}%)"
+    awk -v c="${credits:-0}" -v p="${cpu:-100}" -v mc="$2" -v mp="$3" 'BEGIN{exit !(c>=mc && p<=mp)}'
+    return
+  fi
+  printf '%s\n' "$rows" | awk -F'\t' '{printf "%-24s %-22s %s\n", $1, $2, $3}'
+}
+
 cmd_cert() {
   load_conf; need_az; guard_ours
   local out fqdn
@@ -314,6 +337,7 @@ case "${1:-}" in
   snapshot) load_conf; need_az; guard_ours
     az_ snapshot create -g "$RG" -n "$DISK-$(date -u +%Y%m%d%H%M%S)" --source "$(az_ disk show -g "$RG" -n "$DISK" --query id -o tsv)" \
       --incremental true --sku Standard_LRS --tags cosmocai-stage=true --query name -o tsv ;;
+  azure-metrics) shift; cmd_azure_metrics "$@" ;;
   logs) load_conf; case "${2:-}" in *[!a-z-]*) die "unknown service";; esac
     need_az; guard_ours; vmrun "cosmocai logs '${2:-}' 80" ;;
   start) load_conf; need_az; guard_ours; az_ vm start -g "$RG" -n "$VM"; say "started" ;;

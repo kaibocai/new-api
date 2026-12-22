@@ -156,6 +156,7 @@ cd deploy/azure-staging
 | `./stage.sh backup` | 在 VM 上执行 `pg_dump`，保存到数据盘，保留最近 7 份 |
 | `./stage.sh snapshot` | 为数据盘创建增量快照，放在同一资源组 |
 | `./stage.sh logs [service]` | 查看容器日志 |
+| `./stage.sh azure-metrics [--gate 最少积分 最高CPU%]` | 只读读取 Azure 平台指标：CPU、B 系列 CPU 积分、内存、网络，取最近 5 分钟平均值。加 `--gate` 时按阈值返回退出码，供基准门槛使用 |
 | `./stage.sh allow-my-ip` | 把白名单改为你当前的 IPv4/32 |
 | `./stage.sh destroy --confirm rg-cosmocai-staging` | 删除整个资源组（包括 VM、磁盘、快照、IP、负载均衡），不影响其他资源 |
 
@@ -164,6 +165,26 @@ cd deploy/azure-staging
 **恢复数据库**：在 VM 上运行 `cosmocai restore-db <dump> --yes`。期间 New API 会短暂停止。
 
 **整盘恢复**：用快照新建磁盘，替换 `cosmocai-stg-data` 后重新部署。
+
+### 7a. 私有监控（Prometheus + Grafana，可选）
+
+- **组成**：`app/monitoring/` 是 `docker-compose.yml` 的附加编排，由 VM 上的 `cosmocai monitor up|down|status|snapshot [范围]` 管理：
+  - Prometheus v3.1.0，15 秒抓取一次，保留 7 天，最多 1 GB；
+  - node-exporter v1.8.2，只开启 CPU、内存、负载、网络、磁盘采集器；
+  - Grafana OSS 11.4.0，预置看板 `cosmocai staging`。
+- **资源**：共限制约 0.7 GB 内存和 1.2 个 CPU。
+- **采集来源**：Envoy 管理口的 `/stats/prometheus`，加上 node-exporter。**不采集**请求和回复内容、Key、用户身份。New API 本身不导出指标。
+- **看板**：CPU、内存、网络；Envoy 上正在进行的请求和 SSE 流；按状态码类别的响应速率；4xx、5xx 和上游重置；整条请求（即整条流）耗时的 p50、p95、p99；New API 副本健康数。
+- **不在看板里的**：
+  - TTFT、事件间隔和账务核对：来自 `e2e/sse-bench` 的结果；
+  - B 系列 CPU 积分：用 `./stage.sh azure-metrics` 或 Azure 门户查看。
+  - 流很短（约 2 秒）时，15 秒一次的抓取会漏掉大部分“进行中”峰值。
+- **安全**：所有端口只绑定 VM 的 127.0.0.1（Prometheus 9090、Grafana 3300），不对公网开放。Grafana 关闭注册、匿名访问和一切外呼；登录密码在 VM 上生成，保存在 `$CC_DATA/grafana-admin-password`，权限 400，不打印。
+- **查看方式**：目前的入站只有 443，VM 也没开 SSH。不开新端口的情况下，可以：
+  - 运行 `stage.sh` 调用 `cosmocai monitor snapshot`，得到文字摘要（run-command 的输出上限约 4 KB）；
+  - 在本机隔离栈上用同一套编排查看图形看板。
+  
+  在 VM 上直接看图形看板需要另外决定：要么在现有 443 上加一条带 Grafana 登录的 `/grafana/` 路由（需要重启 Envoy，并把 Grafana 暴露在 /32 白名单后面），要么使用付费的 Bastion。
 
 ## 8. SSE 与发布
 
@@ -283,11 +304,39 @@ cd deploy/azure-staging
 - 发布（`release`）；
 - 15 分钟自动重新锁定。
 
+## 10c. 初始化后的客户端到端验证（2026-12-22）
+
+用户在浏览器里自己完成了初始化，初始化接口保持锁定。之后：
+1. 用 `customer.py` 走正常注册流程，创建测试客户 `stgtest<随机后缀>`。它是普通用户，default 分组，初始余额 $0。
+2. 站点管理员在后台给它增加了 $12 模拟额度。
+3. 测试客户自己创建了一个限额 $11 的 Key。
+
+密码和 Key 只保存在 `.local/test-customer.json`（权限 600）。没有使用管理员凭据。
+
+官方 OpenAI Python SDK 调用一次 `mock-chat`，路径为 Mac → 公网 HTTPS → Azure LB → Envoy → New API → mock：
+
+| 项目 | 结果 |
+|---|---|
+| 流式 | SDK 收到 32 个 chunk，其中 29 个内容事件。首段在 0.443 s，最后一段在 2.693 s，以 `stop` 结束。内容带“模拟输出，非真实推理”标记 |
+| usage | 上游返回 11 个提示 token、29 个补全 token（`stream_options.include_usage`） |
+| 扣费 | 应扣 (11 + 29×2) × 500 = 34,500；实际余额减少 34,500；Key 已用额度增加 34,500；消费日志 1 条，34,500，`is_stream=true` |
+
+之后用 `e2e/sse-bench` 跑了 1 路（5 轮）和 10 路同时进行的流，全部成功、内容完整有序、扣费与日志一致，结果见 `e2e/sse-bench/README.md`。测试客户余额约 $10.4，Key 剩余约 $9.4。
+
+**版本对齐**：只读比对显示，VM 上实际运行的 `app/cosmocai`、`app/docker-compose.yml` 和 `app/envoy.yaml` 与 36205ea9 完全一致（git 对象哈希相同）。差别只有 git checkout 停在 9fea2c24，以及只在本机使用的 `stage.sh`、`README.md`、`acme-dns-wait.sh`。发布时要区分两种目标：
+
+- **只对齐到 36205ea9**：运行中的文件不变，行为不变。`release` 只切换 git checkout，并滚动替换一次 New API（在途流可完成）。自定义域名、证书、站点地址和数据都不受影响。
+- **发布包含本轮新功能的 commit**（尚未推送）：会改变运行行为。
+  - `e2e/sse-envoy/mock_upstream.py` 的监听队列从 5 改为 256。mock 是从源码目录挂载进容器的，`release` 只会替换 New API，所以运行中的 mock 进程仍是旧代码。要生效，需要再重启 `mock-upstream` 容器，这会中断当时正在进行的 mock 流（只影响 mock-chat，几秒内恢复）。
+  - `cosmocai` 新增 `monitor` 子命令。监控容器要另外运行 `cosmocai monitor up` 才会启动，会多用最多约 0.7 GB 内存、1.2 个 CPU；不影响现有容器。
+
+两种情况都建议先运行 `./stage.sh backup`。
+
 ## 11. 尚未验证
 
 - 从其他来源 IP 访问是否被 NSG 拦截（只能从本机的允许 IP 测试）。
 - `systemd-run` 15 分钟后自动重新锁定；`release` 的 git 拉取流程（滚动替换本身已在本地验证）；`backup` 和 `snapshot` 在云上的执行。
-- 经过真实公网和负载均衡的 SDK 流式请求、长流、30 分钟空闲超时，以及 macOS 钥匙串信任私有 CA 后的浏览器访问（都需要先完成初始化）。
+- 经过真实公网的长流和 30 分钟空闲超时；Staging 上 25 路及以上的并发（需要先发布修复后的 mock）；低余额用户（走预扣路径）的并发。
 
 ## 12. 文件
 
@@ -303,4 +352,6 @@ cd deploy/azure-staging
 | `stage.sh` | 本机运维脚本（需要 Azure CLI），用法见本文 |
 | `acme-dns-wait.sh` | certbot 的手动 DNS-01 hook：写出要添加的 TXT 记录，等待所有权威 DNS 返回该值 |
 | `localtest.py` | 本地验收测试 |
+| `customer.py` | 测试客户：正常注册、创建限额 Key、SDK 流式调用并核对扣费；凭据只写入 `.local/` |
+| `app/monitoring/` | 可选私有监控（第 7a 节）；`make_dashboard.py` 生成看板 JSON |
 | `.local/`（不入库） | 订阅名或 ID、来源 IP、SSH 密钥、CA 证书副本；`acme/` 中有 ACME 账号、CSR 和已签发的证书链（公开证书的私钥只在 VM 上） |

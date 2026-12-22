@@ -208,4 +208,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    # The default listen backlog (5) resets connections when dozens of streams
+    # start at once (e2e/sse-bench), which would be measured as gateway errors.
+    ThreadingHTTPServer.request_queue_size = 256
     ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
