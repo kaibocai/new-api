@@ -1,0 +1,25 @@
+# Local roll-drill test only (project ccdrilltest, loopback ports 19950/19951).
+services:
+  new-api:
+    image: python:3.12-alpine
+    command: ["python", "-u", "/app/fake_newapi.py"]
+    environment:
+      - SHUTDOWN_TIMEOUT_SECONDS=120
+      - FAKE_STARTUP_S=2
+      - FAKE_UNHEALTHY_FILE=/flags/unhealthy
+    volumes:
+      - ./fake_newapi.py:/app/fake_newapi.py:ro
+      - ./flags:/flags:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/status | grep -q '\"success\": true'"]
+      interval: 1s
+      timeout: 3s
+      retries: 100
+  envoy:
+    image: envoyproxy/envoy:v1.32.3
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "warn", "--concurrency", "2"]
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+    ports:
+      - "127.0.0.1:19950:10000"
+      - "127.0.0.1:19951:9901"
