@@ -145,11 +145,11 @@
 
 复制 `roll-drill/drill.env.example`，放在 git 之外（或放到已被 git 忽略的 `roll-drill/drill.env`）并填写：
 - Azure 订阅、资源组、VM 名称；
-- compose 项目名和 compose 文件路径，以及可选的 env 文件；
+- compose 项目名和 compose 文件路径，以及可选的 compose env 文件（`DRILL_COMPOSE_ENV`，绝对路径，多个用 `:` 分隔，按顺序作为 `--env-file` 交给 docker compose 解析；多个文件需要支持重复 `--env-file` 的 Compose v2）；
 - 源码目录和期望的 40 位提交 SHA；
 - Envoy admin 端口。
 
-配置文件只逐行解析，不会被 `source`。值只允许 `[A-Za-z0-9_./:@-]`，出现未知键时拒绝运行。
+配置文件只逐行解析，不会被 `source`。值只允许 `[A-Za-z0-9_./:@-]`，出现未知键时拒绝运行。VM 侧也不 `source` 任何部署文件：compose env 文件只由 docker compose 解析；旧的 `DRILL_SOURCE` 键已不支持，出现时 az-drill.sh 和 vm-drill.sh 都会拒绝运行。
 
 ### 操作步骤（各命令都在本目录执行）
 

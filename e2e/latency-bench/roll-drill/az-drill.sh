@@ -37,8 +37,9 @@ if [ -n "${DRILL_CONFIG:-}" ]; then
       AZ_SUBSCRIPTION) AZ_SUBSCRIPTION="$v" ;;
       AZ_RESOURCE_GROUP) AZ_RESOURCE_GROUP="$v" ;;
       AZ_VM) AZ_VM="$v" ;;
-      DRILL_PROJECT|DRILL_COMPOSE_FILE|DRILL_COMPOSE_ENV|DRILL_SOURCE|DRILL_SRC|DRILL_EXPECT_SHA|DRILL_ADMIN_PORT|DRILL_DIR)
+      DRILL_PROJECT|DRILL_COMPOSE_FILE|DRILL_COMPOSE_ENV|DRILL_SRC|DRILL_EXPECT_SHA|DRILL_ADMIN_PORT|DRILL_DIR)
         [ -n "$v" ] && VM_ENV="$VM_ENV '$k=$v'" ;;
+      DRILL_SOURCE) echo "config: DRILL_SOURCE is not supported (files are never sourced); list env files in DRILL_COMPOSE_ENV" >&2; exit 2 ;;
       *) echo "config: unknown key $k" >&2; exit 2 ;;
     esac
   done < "$DRILL_CONFIG"

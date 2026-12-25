@@ -172,9 +172,29 @@ def main():
     check("vm script: missing DRILL_PROJECT = CONFIG FAIL, nothing done", rc == 2 and "CONFIG FAIL" in out and "PRECHECK" not in out, out[-200:])
     with open(cfg, "w") as f:
         f.write(f"# test\nDRILL_PROJECT=ccdrilltest\nDRILL_COMPOSE_FILE={os.path.join(TEST, 'compose.yml')}\n"
-                "DRILL_ADMIN_PORT=19951\nDRILL_DIR=/tmp/ccdrill-test/d\n")
+                "DRILL_ADMIN_PORT=19951\nDRILL_DIR=/tmp/ccdrill-test/d\n"
+                "DRILL_COMPOSE_ENV=/tmp/ccdrill-test/a.env:/tmp/ccdrill-test/b.env\n")
+    # compose env files are handed to docker compose, never sourced: shell syntax in them must not run
+    with open("/tmp/ccdrill-test/a.env", "w") as f:
+        f.write("DRILL_ENV_MARK=a\nX1=`touch /tmp/ccdrill-test/pwned`\nX2=$(touch /tmp/ccdrill-test/pwned)\n")
+    with open("/tmp/ccdrill-test/b.env", "w") as f:
+        f.write("DRILL_ENV_MARK=b\n")
     rc, out = az("precheck", env={**base_env, "DRILL_TEST": "1", "CCDRILL_LOCAL": "1", "DRILL_CONFIG": cfg})
     check("config: DRILL_* settings from DRILL_CONFIG reach the VM script", rc == 0 and "PRECHECK OK" in out, out[-300:])
+    check("compose env files parsed by compose, shell syntax never executed", not os.path.exists("/tmp/ccdrill-test/pwned"))
+    stub = subprocess.run(["/bin/bash", "-c", 'docker() { printf "%s|" "$@"; }; eval "$(sed -n "/^compose()/,/^}/p" "$0")"; '
+                           'DRILL_PROJECT=p DRILL_COMPOSE_FILE=f DRILL_COMPOSE_ENV=/a.env:/b.env compose ps -q',
+                           os.path.join(HERE, "vm-drill.sh")], capture_output=True, text=True).stdout
+    check("compose: one --env-file per entry, in order, before the subcommand",
+          stub == "compose|-p|p|-f|f|--env-file|/a.env|--env-file|/b.env|ps|-q|", stub)
+    with open(cfg, "a") as f:
+        f.write("DRILL_SOURCE=/tmp/ccdrill-test/a.env\n")
+    rc, out = az("precheck", env={**base_env, "DRILL_TEST": "1", "CCDRILL_LOCAL": "1", "DRILL_CONFIG": cfg})
+    check("config: DRILL_SOURCE refused by az-drill.sh", rc == 2 and "DRILL_SOURCE is not supported" in out, out[-200:])
+    for extra, why in (({"DRILL_SOURCE": "/tmp/ccdrill-test/a.env"}, "DRILL_SOURCE"), ({"DRILL_COMPOSE_ENV": "rel.env"}, "absolute-paths")):
+        rc, out = az("precheck", env={**VM_ENV, **extra})
+        check(f"vm script: {why} = CONFIG FAIL, nothing done", rc == 2 and "CONFIG FAIL" in out and why in out
+              and "PRECHECK" not in out, out[-200:])
 
     # --check: no network, no key
     rc, out = subprocess.run([os.path.join(LB, "run.sh"), "--roll-drill", "--check"], env=CLIENT_ENV, capture_output=True, text=True).returncode, ""

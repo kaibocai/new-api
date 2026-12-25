@@ -29,17 +29,12 @@ export LC_ALL=C
 # config file); nothing deployment-specific is built in.
 #   DRILL_PROJECT         compose project name                      (required)
 #   DRILL_COMPOSE_FILE    compose file of the deployment             (required)
-#   DRILL_COMPOSE_ENV     optional --env-file for docker compose
-#   DRILL_SOURCE          optional env files sourced first (':'-separated, e.g. variables the compose file needs)
+#   DRILL_COMPOSE_ENV     optional env files for docker compose (':'-separated, each passed as --env-file
+#                         in order; parsed by compose, never sourced or executed by this script)
 #   DRILL_SRC             git checkout the deployment was built from (required outside tests)
 #   DRILL_EXPECT_SHA      full commit that checkout must be at, clean (required outside tests)
 #   DRILL_ADMIN_PORT      Envoy admin port on 127.0.0.1               (default 9901)
 #   DRILL_DIR             state directory                            (default /var/tmp/newapi-roll-drill)
-_rest="${DRILL_SOURCE:-}"
-while [ -n "$_rest" ]; do
-  _f="${_rest%%:*}"; [ "$_f" = "$_rest" ] && _rest="" || _rest="${_rest#*:}"
-  if [ -n "$_f" ] && [ -r "$_f" ]; then set -a; . "$_f"; set +a; fi
-done
 ADMIN_PORT="${DRILL_ADMIN_PORT:-9901}"
 SRC="${DRILL_SRC:-}"
 D="${DRILL_DIR:-/var/tmp/newapi-roll-drill}"
@@ -51,18 +46,25 @@ HEALTH_TIMEOUT="${DRILL_HEALTH_TIMEOUT:-240}"
 SETTLE_S=5            # Envoy health-checks every 2 s and ignores new hosts until the first pass
 STOP_TIMEOUT=130      # docker stop -t 130 (the app drains up to SHUTDOWN_TIMEOUT_SECONDS=120)
 
-compose() {
-  if [ -n "${DRILL_COMPOSE_ENV:-}" ]; then
-    docker compose -p "$DRILL_PROJECT" -f "$DRILL_COMPOSE_FILE" --env-file "$DRILL_COMPOSE_ENV" "$@"
-  else
-    docker compose -p "$DRILL_PROJECT" -f "$DRILL_COMPOSE_FILE" "$@"
-  fi
+compose() {  # prepends --env-file per DRILL_COMPOSE_ENV entry, last entry first, so the order is kept
+  local rest="${DRILL_COMPOSE_ENV:-}" f
+  while [ -n "$rest" ]; do
+    f="${rest##*:}"; [ "$f" = "$rest" ] && rest="" || rest="${rest%:*}"
+    [ -n "$f" ] && set -- --env-file "$f" "$@"
+  done
+  docker compose -p "$DRILL_PROJECT" -f "$DRILL_COMPOSE_FILE" "$@"
 }
 PROJECT="${DRILL_PROJECT:-}"
 config_ok() {  # required settings present; prints CONFIG FAIL otherwise
   local miss=""
   [ -n "${DRILL_PROJECT:-}" ] || miss="$miss DRILL_PROJECT"
   [ -n "${DRILL_COMPOSE_FILE:-}" ] && [ -r "${DRILL_COMPOSE_FILE:-}" ] || miss="$miss DRILL_COMPOSE_FILE"
+  [ -z "${DRILL_SOURCE:-}" ] || miss="$miss DRILL_SOURCE(unsupported:use-DRILL_COMPOSE_ENV)"
+  local rest="${DRILL_COMPOSE_ENV:-}" f
+  while [ -n "$rest" ]; do
+    f="${rest%%:*}"; [ "$f" = "$rest" ] && rest="" || rest="${rest#*:}"
+    case "$f" in /*) [ -r "$f" ] && [ -f "$f" ] || miss="$miss DRILL_COMPOSE_ENV($f)" ;; *) miss="$miss DRILL_COMPOSE_ENV(absolute-paths)" ;; esac
+  done
   if [ -z "${DRILL_TEST:-}" ]; then
     [ -n "$SRC" ] || miss="$miss DRILL_SRC"
     printf '%s' "$EXPECT_SHA_DEFAULT" | grep -qE '^[0-9a-f]{40}$' || miss="$miss DRILL_EXPECT_SHA(40-hex)"
